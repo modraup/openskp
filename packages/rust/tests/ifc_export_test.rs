@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 
 use openskp::{
     classify_element, generate_ifc_guid, to_ifc, CurveArc, CurveSetMetadata, GlbPrimitive,
-    GltfMaterial, IfcClassifier, InstanceNode, MeshMetadata, Scene, METRES_TO_INCHES, METRES_TO_MM,
+    GltfMaterial, IfcClassifier, IfcError, InstanceNode, MeshMetadata, Scene, METRES_TO_INCHES,
+    METRES_TO_MM,
 };
 
 // ---------------------------------------------------------------------------
@@ -33,6 +34,9 @@ fn prim(
         indices: indices.to_vec(),
         material_index,
         geom_name: geom_name.to_string(),
+        back_triangles: Vec::new(),
+        unpainted_back: false,
+        origin: [0.0; 3],
     }
 }
 
@@ -106,7 +110,7 @@ fn mesh_scene(name: &str, positions: &[f32], indices: &[u32]) -> Scene {
 }
 
 fn ifc(scene: &Scene) -> String {
-    to_ifc(scene, METRES_TO_MM, "IFC4", None, false)
+    to_ifc(scene, METRES_TO_MM, "IFC4", None, false).unwrap()
 }
 
 /// The first STEP entity line containing `token`.
@@ -331,7 +335,8 @@ fn to_ifc_accepts_custom_classifier_override() {
         "IFC4",
         Some(&always_column),
         false,
-    );
+    )
+    .unwrap();
     assert!(!ifc_text.contains("IFCWALL("));
     assert!(ifc_text.contains("IFCCOLUMN("));
 }
@@ -346,7 +351,8 @@ fn to_ifc_custom_classifier_types_every_element() {
         "IFC4",
         Some(always_column),
         false,
-    );
+    )
+    .unwrap();
     assert!(!ifc_text.contains("IFCWALL("));
     assert!(!ifc_text.contains("IFCDOOR("));
     assert_eq!(ifc_text.matches("IFCCOLUMN(").count(), 2);
@@ -366,12 +372,31 @@ fn a_custom_classifier_is_called_with_the_display_name_and_layer() {
         "IFC4",
         Some(&classify),
         false,
-    );
+    )
+    .unwrap();
     assert_eq!(
         *seen.borrow(),
         [("Stud 12".to_string(), "Layer0".to_string())]
     );
     assert!(ifc_text.contains("IFCCOLUMN("));
+}
+
+#[test]
+fn a_custom_classifier_receives_raw_unescaped_text() {
+    let mut scene = mesh_scene("Wände 'A'", &TRIANGLE, &[0, 1, 2]);
+    scene.mesh_index.get_mut("Wände 'A'").unwrap().layer = "Außenwände".to_string();
+    let seen = std::cell::RefCell::new(Vec::new());
+    let classify = |name: &str, layer: &str| {
+        seen.borrow_mut()
+            .push((name.to_string(), layer.to_string()));
+        ("IFCWALL".to_string(), "IfcWall".to_string())
+    };
+    let ifc_text = to_ifc(&scene, METRES_TO_MM, "IFC4", Some(&classify), false).unwrap();
+    assert_eq!(
+        *seen.borrow(),
+        [("Wände 'A'".to_string(), "Außenwände".to_string())]
+    );
+    assert!(ifc_text.contains("W\\X2\\00E4\\X0\\nde ''A''"));
 }
 
 #[test]
@@ -456,7 +481,7 @@ fn to_ifc_converts_gltf_y_up_to_ifc_z_up() {
         &[0.0, 0.0, 0.0, 2.0, 3.0, 5.0, 0.0, 1.0, 0.0],
         &[0, 1, 2],
     );
-    let ifc_text = to_ifc(&scene, 1.0, "IFC4", None, false);
+    let ifc_text = to_ifc(&scene, 1.0, "IFC4", None, false).unwrap();
     // glTF (2.0, 3.0, 5.0) is SketchUp (x=2.0, y=-5.0, z=3.0).
     assert!(ifc_text.contains("(2.000000,-5.000000,3.000000)"));
     assert!(!ifc_text.contains("(2.000000,3.000000,5.000000)"));
@@ -607,7 +632,7 @@ fn to_ifc_classify_using_full_path_opt_in() {
     assert!(default_text.contains("IFCBUILDINGELEMENTPROXY"));
     assert!(!default_text.contains("IFCWALL("));
 
-    let opted_in_text = to_ifc(&scene, METRES_TO_MM, "IFC4", None, true);
+    let opted_in_text = to_ifc(&scene, METRES_TO_MM, "IFC4", None, true).unwrap();
     assert!(opted_in_text.contains("IFCWALL("));
     // The real, clean name is still what's shown.
     assert!(opted_in_text.contains("'Stud 12'"));
@@ -638,7 +663,7 @@ fn export_ifc_writes_a_file() {
 
 #[test]
 fn the_header_names_the_schema_and_a_utc_timestamp() {
-    let text = to_ifc(&create_mock_scene(), METRES_TO_MM, "ifc2x3", None, false);
+    let text = to_ifc(&create_mock_scene(), METRES_TO_MM, "ifc2x3", None, false).unwrap();
     assert!(text
         .starts_with("ISO-10303-21;\r\nHEADER;\r\nFILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');\r\n"));
     assert!(text.contains("FILE_SCHEMA(('IFC2X3'));"));
@@ -655,6 +680,7 @@ fn the_header_names_the_schema_and_a_utc_timestamp() {
         "{stamp}"
     );
     assert!(to_ifc(&create_mock_scene(), METRES_TO_MM, "", None, false)
+        .unwrap()
         .contains("FILE_SCHEMA(('IFC4'));"));
 }
 
@@ -772,7 +798,8 @@ fn ifc2x3_products_use_that_schemas_attribute_counts() {
         "IFC2X3",
         None,
         false,
-    );
+    )
+    .unwrap();
     assert_eq!(split_attributes(entity_line(&text, "=IFCWALL(")).len(), 8);
     let door = to_ifc(
         &mesh_scene("Front Door", &TRIANGLE, &[0, 1, 2]),
@@ -780,7 +807,8 @@ fn ifc2x3_products_use_that_schemas_attribute_counts() {
         "IFC2X3",
         None,
         false,
-    );
+    )
+    .unwrap();
     assert_eq!(split_attributes(entity_line(&door, "=IFCDOOR(")).len(), 10);
 }
 
@@ -802,7 +830,8 @@ fn an_unknown_custom_type_keeps_nine_attributes() {
         "IFC4",
         Some(&classify),
         false,
-    );
+    )
+    .unwrap();
     let attrs = split_attributes(entity_line(&text, "=IFCMADEUPTHING("));
     assert_eq!(attrs.len(), 9);
     assert_eq!(attrs[8], "$");
@@ -972,6 +1001,67 @@ mod conformance {
         let text = ifc(&mesh_scene("Broken", &pts(&[A, B, C]), &[0, 1, 9]));
         assert_eq!(closed_flag(&text), ".F.");
         assert!(text.contains("((1,2,10))"));
+    }
+
+    #[test]
+    fn control_characters_and_del_are_escaped_without_splitting_lines() {
+        let mut scene = mesh_scene("Wall\nOne\x7f", &TRIANGLE, &[0, 1, 2]);
+        scene
+            .mesh_index
+            .get_mut("Wall\nOne\x7f")
+            .unwrap()
+            .properties = props(&[("note\tkey", "line1\r\nline2\0\x1f\x7f")]);
+        let text = ifc(&scene);
+        assert!(text.contains("Wall\\X2\\000A\\X0\\One\\X2\\007F\\X0\\"));
+        assert!(text.contains("note\\X2\\0009\\X0\\key"));
+        assert!(text.contains("line1\\X2\\000D000A\\X0\\line2\\X2\\0000001F007F\\X0\\"));
+        assert_step_well_formed(&text);
+    }
+
+    #[test]
+    fn non_finite_scale_and_coordinates_return_errors_before_writing() {
+        let good = mesh_scene("Wall", &TRIANGLE, &[0, 1, 2]);
+        assert_eq!(
+            to_ifc(&good, f64::NAN, "IFC4", None, false),
+            Err(IfcError::NonFiniteScale)
+        );
+        assert_eq!(
+            to_ifc(&good, f64::INFINITY, "IFC4", None, false),
+            Err(IfcError::NonFiniteScale)
+        );
+
+        let nan_mesh = mesh_scene(
+            "Wall",
+            &[f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            &[0, 1, 2],
+        );
+        assert_eq!(
+            to_ifc(&nan_mesh, METRES_TO_MM, "IFC4", None, false),
+            Err(IfcError::NonFiniteCoordinate)
+        );
+
+        let mut inf_curve = Scene {
+            scene_hierarchy: root(),
+            ..Scene::default()
+        };
+        inf_curve.curve_sets.push(CurveSetMetadata {
+            name: "C".to_string(),
+            points_m: vec![[0.0, 0.0, 0.0], [1e308, 0.0, 0.0]],
+            ..CurveSetMetadata::default()
+        });
+        assert_eq!(
+            to_ifc(&inf_curve, METRES_TO_MM, "IFC4", None, false),
+            Err(IfcError::NonFiniteCoordinate)
+        );
+
+        let dir = std::env::temp_dir().join(format!("openskp_ifc_nan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_path = dir.join("nested").join("bad.ifc");
+        let err = openskp::export_ifc(&nan_mesh, &out_path, METRES_TO_MM, "IFC4", None, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!out_path.exists());
+        assert!(!dir.exists());
     }
 }
 
@@ -1313,20 +1403,337 @@ mod curve_annotations {
     // test_a_reader_actually_parses_the_whole_file needs ifcopenshell; its
     // writer-side half is assert_step_well_formed above.
 
-    // capilla's 20 loose-edge runs: 5 at the model root, 15 inside the
-    // "puerta" component. None of them is a proven arc, so they stay
-    // polylines.
+    // capilla's 20 loose-edge runs: 5 at the model root (1 hidden, 4 visible),
+    // 15 inside the "puerta" component. Default build_scene omits the hidden
+    // loose edge (19); include_hidden restores all 20.
     #[test]
     fn a_real_files_curve_sets_arrive_intact() {
-        let scene = openskp::SkpFile::open(common::fixture("capilla_quiroz_v17.skp"))
-            .unwrap()
-            .build_scene(&openskp::ParseOptions::default())
-            .unwrap();
+        let skp = openskp::SkpFile::open(common::fixture("capilla_quiroz_v17.skp")).unwrap();
+        let scene = skp.build_scene(&openskp::ParseOptions::default()).unwrap();
         let text = ifc(&scene);
         assert_ids_are_dense(&text);
         assert_step_well_formed(&text);
-        assert_eq!(text.matches("IFCANNOTATION(").count(), 20);
-        assert_eq!(text.matches("IFCPOLYLINE(").count(), 20);
+        assert_eq!(text.matches("IFCANNOTATION(").count(), 19);
+        assert_eq!(text.matches("IFCPOLYLINE(").count(), 19);
         assert!(!text.contains("IFCINDEXEDPOLYCURVE("));
+
+        let scene_all = skp
+            .build_scene(&openskp::ParseOptions::new().with_include_hidden(true))
+            .unwrap();
+        let text_all = ifc(&scene_all);
+        assert_ids_are_dense(&text_all);
+        assert_step_well_formed(&text_all);
+        assert_eq!(text_all.matches("IFCANNOTATION(").count(), 20);
+        assert_eq!(text_all.matches("IFCPOLYLINE(").count(), 20);
+        assert!(!text_all.contains("IFCINDEXEDPOLYCURVE("));
     }
+}
+
+mod ifc2x3_conformance {
+    use super::*;
+
+    fn ifc2x3(scene: &Scene) -> String {
+        to_ifc(scene, METRES_TO_MM, "IFC2X3", None, false).unwrap()
+    }
+
+    #[test]
+    fn closed_solid_uses_faceted_brep_and_open_mesh_uses_surface_model() {
+        let tetra = mesh_scene(
+            "ClosedCrate",
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            &[0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3],
+        );
+        let closed_text = ifc2x3(&tetra);
+        assert!(closed_text.contains("FILE_SCHEMA(('IFC2X3'));"));
+        assert!(!closed_text.contains("IFCTRIANGULATEDFACESET("));
+        assert!(!closed_text.contains("IFCCARTESIANPOINTLIST3D("));
+        assert_eq!(closed_text.matches("IFCPOLYLOOP(").count(), 4);
+        assert_eq!(closed_text.matches("IFCFACEOUTERBOUND(").count(), 4);
+        assert_eq!(closed_text.matches("IFCFACE(").count(), 4);
+        assert!(closed_text.contains("IFCCLOSEDSHELL("));
+        assert!(closed_text.contains("IFCFACETEDBREP("));
+        assert!(closed_text.contains("'Body','Brep',"));
+        assert_ids_are_dense(&closed_text);
+        assert_step_well_formed(&closed_text);
+
+        let open_text = ifc2x3(&mesh_scene("OpenSheet", &TRIANGLE, &[0, 1, 2]));
+        assert!(!open_text.contains("IFCTRIANGULATEDFACESET("));
+        assert!(!open_text.contains("IFCCARTESIANPOINTLIST3D("));
+        assert!(open_text.contains("IFCCONNECTEDFACESET("));
+        assert!(open_text.contains("IFCFACEBASEDSURFACEMODEL("));
+        assert!(open_text.contains("'Body','SurfaceModel',"));
+        assert_ids_are_dense(&open_text);
+        assert_step_well_formed(&open_text);
+    }
+
+    #[test]
+    fn arcs_and_circles_use_trimmed_curve_circle_and_composite_curve() {
+        let s45 = std::f64::consts::FRAC_1_SQRT_2;
+        let scene = Scene {
+            scene_hierarchy: root(),
+            curve_sets: vec![
+                CurveSetMetadata {
+                    name: "QuarterArc".to_string(),
+                    points_m: vec![[1.0, 0.0, 0.0], [s45, 0.0, -s45], [0.0, 0.0, -1.0]],
+                    closed: false,
+                    arc: Some(CurveArc {
+                        points: vec![[1.0, 0.0, 0.0], [s45, 0.0, -s45], [0.0, 0.0, -1.0]],
+                        segments: vec![[0, 1, 2]],
+                    }),
+                    ..CurveSetMetadata::default()
+                },
+                CurveSetMetadata {
+                    name: "FullCircle".to_string(),
+                    points_m: vec![
+                        [1.0, 0.0, 0.0],
+                        [0.0, 0.0, -1.0],
+                        [-1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                    ],
+                    closed: true,
+                    arc: Some(CurveArc {
+                        points: vec![
+                            [1.0, 0.0, 0.0],
+                            [0.0, 0.0, -1.0],
+                            [-1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0],
+                        ],
+                        segments: vec![[0, 1, 2], [2, 3, 0]],
+                    }),
+                    ..CurveSetMetadata::default()
+                },
+                CurveSetMetadata {
+                    name: "WaveArc".to_string(),
+                    points_m: vec![
+                        [0.0, 0.0, 0.0],
+                        [1.0, 0.0, -1.0],
+                        [2.0, 0.0, 0.0],
+                        [3.0, 0.0, 1.0],
+                        [4.0, 0.0, 0.0],
+                    ],
+                    closed: false,
+                    arc: Some(CurveArc {
+                        points: vec![
+                            [0.0, 0.0, 0.0],
+                            [1.0, 0.0, -1.0],
+                            [2.0, 0.0, 0.0],
+                            [3.0, 0.0, 1.0],
+                            [4.0, 0.0, 0.0],
+                        ],
+                        segments: vec![[0, 1, 2], [2, 3, 4]],
+                    }),
+                    ..CurveSetMetadata::default()
+                },
+                CurveSetMetadata {
+                    name: "DegenerateArc".to_string(),
+                    points_m: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+                    closed: false,
+                    arc: Some(CurveArc {
+                        points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+                        segments: vec![[0, 1, 2]],
+                    }),
+                    ..CurveSetMetadata::default()
+                },
+            ],
+            ..Scene::default()
+        };
+
+        let text = ifc2x3(&scene);
+        assert!(!text.contains("IFCINDEXEDPOLYCURVE("));
+        assert!(!text.contains("IFCARCINDEX("));
+        assert!(!text.contains("IFCCARTESIANPOINTLIST3D("));
+        assert_eq!(text.matches("=IFCCIRCLE(").count(), 4);
+        assert_eq!(text.matches("=IFCTRIMMEDCURVE(").count(), 3);
+        assert!(text.contains("IFCPARAMETERVALUE(1.570796)"));
+        assert_eq!(text.matches("=IFCCOMPOSITECURVE(").count(), 1);
+        assert_eq!(text.matches("=IFCCOMPOSITECURVESEGMENT(").count(), 2);
+        assert_eq!(text.matches("=IFCPOLYLINE(").count(), 1);
+        assert_ids_are_dense(&text);
+        assert_step_well_formed(&text);
+    }
+
+    #[test]
+    fn proxy_composition_type_roof_shape_type_and_door_attr_count() {
+        let proxy_text = ifc2x3(&mesh_scene("Mystery Box", &TRIANGLE, &[0, 1, 2]));
+        let proxy_attrs = split_attributes(entity_line(&proxy_text, "IFCBUILDINGELEMENTPROXY("));
+        assert_eq!(proxy_attrs.len(), 9);
+        assert_eq!(proxy_attrs[8], ".ELEMENT.");
+
+        let roof_text = ifc2x3(&mesh_scene("Gable Roof", &TRIANGLE, &[0, 1, 2]));
+        let roof_attrs = split_attributes(entity_line(&roof_text, "IFCROOF("));
+        assert_eq!(roof_attrs.len(), 9);
+        assert_eq!(roof_attrs[8], ".NOTDEFINED.");
+
+        let door_text = ifc2x3(&mesh_scene("Front Door", &TRIANGLE, &[0, 1, 2]));
+        let door_attrs = split_attributes(entity_line(&door_text, "IFCDOOR("));
+        assert_eq!(door_attrs.len(), 10);
+        assert_ids_are_dense(&door_text);
+        assert_step_well_formed(&door_text);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Element assemblies and the path classifier
+// ---------------------------------------------------------------------------
+
+fn node(name: &str, path: &str, children: Vec<InstanceNode>) -> InstanceNode {
+    InstanceNode {
+        name: name.to_string(),
+        path: path.to_string(),
+        children,
+        ..InstanceNode::default()
+    }
+}
+
+/// One triangle per `(name, path)` leaf, under `hierarchy`.
+fn grouped_scene(hierarchy: InstanceNode, leaves: &[(&str, &str)]) -> Scene {
+    let mut scene = Scene {
+        scene_hierarchy: node("ROOT", "ROOT", vec![hierarchy]),
+        gltf_materials: vec![material([0.5, 0.5, 0.5, 1.0])],
+        ..Scene::default()
+    };
+    for (i, (name, path)) in leaves.iter().enumerate() {
+        let key = format!("mesh_{i}");
+        scene
+            .glb_primitives
+            .push(prim(&key, 0, &TRIANGLE, &[0, 1, 2]));
+        let mut m = meta(name);
+        m.path = path.to_string();
+        scene.mesh_index.insert(key, m);
+    }
+    scene
+}
+
+fn line_with<'a>(text: &'a str, parts: &[&str]) -> &'a str {
+    text.lines()
+        .find(|l| parts.iter().all(|p| l.contains(p)))
+        .unwrap_or_else(|| panic!("no line with {parts:?}"))
+}
+
+fn step_id(line: &str) -> &str {
+    line.split('=').next().unwrap()
+}
+
+/// The ids in the last parenthesized list of a relation line.
+fn refs(line: &str) -> Vec<&str> {
+    let open = line.rfind("(#").unwrap();
+    let close = line[open..].find(')').unwrap() + open;
+    line[open + 1..close].split(',').collect()
+}
+
+#[test]
+fn to_ifc_wraps_a_named_wrapper_in_an_element_assembly() {
+    let mut wall = node(
+        "W-2",
+        "ROOT / W-2",
+        vec![
+            node("Stud 1", "ROOT / W-2 / Stud 1", vec![]),
+            node("Plate 1", "ROOT / W-2 / Plate 1", vec![]),
+        ],
+    );
+    wall.properties = props(&[("MarkID", "M7")]);
+    let text = ifc(&grouped_scene(
+        wall,
+        &[
+            ("Stud 1", "ROOT / W-2 / Stud 1"),
+            ("Plate 1", "ROOT / W-2 / Plate 1"),
+        ],
+    ));
+
+    assert_eq!(text.matches("IFCELEMENTASSEMBLY(").count(), 1);
+    let assembly = line_with(&text, &["IFCELEMENTASSEMBLY(", "'W-2'"]);
+    assert!(assembly.ends_with(",$,$,$,.NOTDEFINED.);"), "{assembly}");
+    let assembly = step_id(assembly);
+    let stud = step_id(line_with(&text, &["IFCBUILDINGELEMENTPROXY", "'Stud 1'"]));
+    let plate = step_id(line_with(&text, &["IFCBUILDINGELEMENTPROXY", "'Plate 1'"]));
+
+    let members = line_with(&text, &["IFCRELAGGREGATES(", &format!(",{assembly},(")]);
+    assert_eq!(refs(members), [stud, plate]);
+    let contained = line_with(&text, &["IFCRELCONTAINEDINSPATIALSTRUCTURE("]);
+    assert_eq!(refs(contained), [assembly]);
+
+    // The wrapper's properties go on the assembly.
+    line_with(&text, &["'MarkID'", "'M7'"]);
+    line_with(
+        &text,
+        &["IFCRELDEFINESBYPROPERTIES(", &format!("({assembly})")],
+    );
+}
+
+#[test]
+fn to_ifc_keeps_a_wrapper_with_a_generated_name_flat() {
+    let mut wrapper = node(
+        "Component_2",
+        "ROOT / Component_2",
+        vec![node("Stud 1", "ROOT / Component_2 / Stud 1", vec![])],
+    );
+    wrapper.name_is_generated = true;
+    let text = ifc(&grouped_scene(
+        wrapper,
+        &[("Stud 1", "ROOT / Component_2 / Stud 1")],
+    ));
+    assert!(!text.contains("IFCELEMENTASSEMBLY("));
+    assert_eq!(text.matches("IFCRELAGGREGATES(").count(), 3);
+    let stud = step_id(line_with(&text, &["IFCBUILDINGELEMENTPROXY", "'Stud 1'"]));
+    let contained = line_with(&text, &["IFCRELCONTAINEDINSPATIALSTRUCTURE("]);
+    assert_eq!(refs(contained), [stud]);
+}
+
+#[test]
+fn to_ifc_aggregates_a_nested_assembly_into_its_parent() {
+    let door = node(
+        "door1",
+        "ROOT / W-2 / door1",
+        vec![node("Hinge", "ROOT / W-2 / door1 / Hinge", vec![])],
+    );
+    let text = ifc(&grouped_scene(
+        node("W-2", "ROOT / W-2", vec![door]),
+        &[
+            ("Hinge", "ROOT / W-2 / door1 / Hinge"),
+            ("W-2", "ROOT / W-2"),
+        ],
+    ));
+    let wall = step_id(line_with(&text, &["IFCELEMENTASSEMBLY(", "'W-2'"]));
+    let door = step_id(line_with(&text, &["IFCELEMENTASSEMBLY(", "'door1'"]));
+    // Geometry of the wrapper itself is a member of it, in the same relation.
+    let own = step_id(line_with(&text, &["IFCBUILDINGELEMENTPROXY(", "'W-2'"]));
+    let members = line_with(&text, &["IFCRELAGGREGATES(", &format!(",{wall},(")]);
+    assert_eq!(refs(members), [door, own]);
+    let contained = line_with(&text, &["IFCRELCONTAINEDINSPATIALSTRUCTURE("]);
+    assert_eq!(refs(contained), [wall]);
+}
+
+#[test]
+fn to_ifc_types_a_truss_assembly_by_its_name_or_layer() {
+    for (name, layer) in [("RT-2 Truss", ""), ("RT-2", "Trusses")] {
+        let mut truss = node(name, "p", vec![node("Profile", "p / Profile", vec![])]);
+        truss.layer = layer.to_string();
+        let text = ifc(&grouped_scene(truss, &[("Profile", "p / Profile")]));
+        assert!(line_with(&text, &["IFCELEMENTASSEMBLY("]).ends_with(".TRUSS.);"));
+    }
+}
+
+#[test]
+fn a_path_classifier_receives_the_hierarchy_path() {
+    let scene = grouped_scene(
+        node(
+            "W-2",
+            "ROOT / W-2",
+            vec![node("S", "ROOT / W-2 / S", vec![])],
+        ),
+        &[("S", "ROOT / W-2 / S")],
+    );
+    let seen = std::cell::RefCell::new(Vec::new());
+    let classify = |name: &str, layer: &str, path: &str| {
+        seen.borrow_mut()
+            .push([name, layer, path].map(String::from));
+        ("IFCMEMBER".to_string(), "IfcMember".to_string())
+    };
+    let text =
+        openskp::to_ifc_with_path_classifier(&scene, METRES_TO_MM, "IFC4", &classify).unwrap();
+    assert_eq!(
+        *seen.borrow(),
+        [["S", "Layer0", "ROOT / W-2 / S"].map(String::from)]
+    );
+    assert!(text.contains("IFCMEMBER("));
 }

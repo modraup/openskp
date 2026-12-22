@@ -5,7 +5,6 @@
 #include <flatbuffers/flatbuffers.h>
 #include <fstream>
 #include <functional>
-#include <iostream>
 #include <map>
 #include <miniz.h>
 #include <set>
@@ -71,11 +70,12 @@ struct Leaf {
 // openskp.export.fragments._collect_leaves exactly - see that function's
 // own docstring for the full rationale.
 void collect_leaves(const InstancedNode& node, const InstancedNode* root, const Mat4& parent_matrix,
-                    std::vector<Leaf>& out) {
+                    std::vector<Leaf>& out, bool include_hidden) {
+  if (!include_hidden && node.hidden.value_or(false)) return;
   const Mat4 world = mat4_mul(parent_matrix, node.matrix);
   const bool is_named_wrapper = (&node != root) && !node.name_is_generated;
   if (node.mesh_resource_id || is_named_wrapper) out.push_back(Leaf{&node, world});
-  for (auto& child : node.children) collect_leaves(child, root, world, out);
+  for (auto& child : node.children) collect_leaves(child, root, world, out, include_hidden);
 }
 
 struct Trs {
@@ -501,9 +501,10 @@ std::vector<std::uint8_t> zlib_decompress(const std::vector<std::uint8_t>& data)
 
 }  // namespace
 
-std::vector<std::uint8_t> to_fragments(const InstancedScene& scene, bool raw) {
+std::vector<std::uint8_t> to_fragments(const InstancedScene& scene, bool raw, bool include_hidden) {
   std::vector<Leaf> leaves;
-  collect_leaves(scene.scene_hierarchy, &scene.scene_hierarchy, kIdentityMatrix, leaves);
+  collect_leaves(scene.scene_hierarchy, &scene.scene_hierarchy, kIdentityMatrix, leaves,
+                 include_hidden);
 
   std::map<std::string, const InstancedMeshResource*> resource_by_id;
   for (auto& r : scene.mesh_resources) resource_by_id[r.id] = &r;
@@ -692,6 +693,7 @@ std::vector<std::uint8_t> to_fragments(const InstancedScene& scene, bool raw) {
       const auto trs = decompose_trs(leaf.world);
       for (std::size_t prim_idx = 0; prim_idx < res->primitives.size(); ++prim_idx) {
         const auto& prim = res->primitives[prim_idx];
+        if (prim.unpainted_back) continue;
         const auto material_index = get_material_index(static_cast<int>(prim.material_index));
         // Normally exactly one shell; more than one only when the
         // primitive's own triangle count exceeded what a single shell can
@@ -824,8 +826,13 @@ std::vector<std::uint8_t> to_fragments(const InstancedScene& scene, bool raw) {
   build_spatial_node =
       [&](const InstancedNode& node) -> ::flatbuffers::Offset<fb::SpatialStructure> {
     std::vector<::flatbuffers::Offset<fb::SpatialStructure>> child_offsets;
-    child_offsets.reserve(node.children.size());
-    for (auto& child : node.children) child_offsets.push_back(build_spatial_node(child));
+    if (include_hidden || !node.hidden.value_or(false)) {
+      child_offsets.reserve(node.children.size());
+      for (auto& child : node.children) {
+        if (!include_hidden && child.hidden.value_or(false)) continue;
+        child_offsets.push_back(build_spatial_node(child));
+      }
+    }
     const auto children_vec = fbb.CreateVector(child_offsets);
 
     ::flatbuffers::Offset<::flatbuffers::String> category_off = 0;
@@ -867,14 +874,20 @@ std::vector<std::uint8_t> to_fragments(const InstancedScene& scene, bool raw) {
 }
 
 void export_fragments(const InstancedScene& scene, const std::filesystem::path& output_path,
-                      bool raw) {
-  std::filesystem::create_directories(output_path.parent_path());
-  const auto data = to_fragments(scene, raw);
+                      bool raw, bool include_hidden) {
+  if (output_path.has_parent_path()) {
+    std::filesystem::create_directories(output_path.parent_path());
+  }
+  const auto data = to_fragments(scene, raw, include_hidden);
   std::ofstream out(output_path, std::ios::binary);
   out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
 }
 
 InstancedScene from_fragments(const std::vector<std::uint8_t>& data) {
+  return from_fragments(data, ParseOptions{});
+}
+
+InstancedScene from_fragments(const std::vector<std::uint8_t>& data, const ParseOptions& options) {
   std::vector<std::uint8_t> raw_bytes;
   try {
     raw_bytes = zlib_decompress(data);
@@ -1034,9 +1047,12 @@ InstancedScene from_fragments(const std::vector<std::uint8_t>& data) {
                                                     : fb::RepresentationClass_SHELL;
       if (!is_supported_representation_class(rep_class)) {
         if (!warned_unsupported) {
-          std::cerr
-              << "openskp from_fragments: skipping a sample with unsupported RepresentationClass="
-              << static_cast<int>(rep_class) << " (only SHELL is read today).\n";
+          if (options.log) {
+            const std::string msg =
+                "openskp from_fragments: skipping a sample with unsupported RepresentationClass=" +
+                std::to_string(static_cast<int>(rep_class)) + " (only SHELL is read today).";
+            options.log(LogLevel::warning, msg);
+          }
           warned_unsupported = true;
         }
         continue;
@@ -1154,11 +1170,15 @@ InstancedScene from_fragments(const std::vector<std::uint8_t>& data) {
 }
 
 InstancedScene read_fragments(const std::filesystem::path& path) {
+  return read_fragments(path, ParseOptions{});
+}
+
+InstancedScene read_fragments(const std::filesystem::path& path, const ParseOptions& options) {
   std::ifstream in(path, std::ios::binary);
   if (!in) throw std::runtime_error("Fragments import: could not open " + path.string());
   std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)),
                                  std::istreambuf_iterator<char>());
-  return from_fragments(data);
+  return from_fragments(data, options);
 }
 
 }  // namespace openskp

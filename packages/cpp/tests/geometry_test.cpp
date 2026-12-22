@@ -210,6 +210,20 @@ TEST(Geometry, AttributeDictionariesDecodeBooleanValue) {
   EXPECT_EQ(yes.to_string(), "1");
 }
 
+TEST(Geometry, AttributeDictionariesDecodeTimeValue) {
+  // SketchUp 2025 `set_attribute(..., Time.at(1700000000))`: A438 { AC38 u32 }.
+  auto entries = concat({entry("time", tlv("AC38", {0x00, 0xF1, 0x53, 0x65})),
+                         entry("late", tlv("AC38", {0xFF, 0xFF, 0xFF, 0xFF})),
+                         entry("short", tlv("AC38", {1, 2, 3}))});
+  auto dicts = attribute_dicts_for(named_dict("d", entries));
+  const auto& time = dicts.at("d").at("time");
+  EXPECT_EQ(time.kind, ParsedAttribute::Kind::Integer);
+  EXPECT_EQ(time.integer, 1700000000);
+  EXPECT_EQ(dicts.at("d").at("late").integer, 4294967295);
+  EXPECT_EQ(dicts.at("d").at("late").to_string(), "4294967295");
+  EXPECT_EQ(dicts.at("d").at("short").kind, ParsedAttribute::Kind::Null);
+}
+
 TEST(Geometry, AttributeDictionariesDecodeIntegerValue) {
   auto dicts =
       attribute_dicts_for(named_dict("fbd-einfo", entry("angle", tlv("A738", i32_bytes(-7)))));
@@ -284,6 +298,34 @@ TEST(Geometry, AttributeDictionariesDecodeNestedArray) {
   EXPECT_EQ(cords.to_string(), "25.17,0.07,25.17,15.35");
 }
 
+TEST(Geometry, AttributeDictionariesKeepCommasForLeadingEmptyArrayElements) {
+  auto leading_null = concat({entry_value({}), entry_value(tlv("AD38", test::bytes("x")))});
+  auto two_nulls = concat({entry_value({}), entry_value({})});
+  auto leading_empty_str =
+      concat({entry_value(tlv("AD38", {})), entry_value(tlv("AD38", test::bytes("x")))});
+  auto leading_empty_arr =
+      concat({entry_value(tlv("AE38", {})), entry_value(tlv("AD38", test::bytes("x")))});
+  auto middle_null = concat({entry_value(tlv("A738", i32_bytes(1))), entry_value({}),
+                             entry_value(tlv("AD38", test::bytes("x")))});
+  auto trailing_null = concat({entry_value(tlv("AD38", test::bytes("x"))), entry_value({})});
+  auto entries = concat({
+      entry("leading_null", tlv("AE38", leading_null)),
+      entry("two_nulls", tlv("AE38", two_nulls)),
+      entry("leading_empty_str", tlv("AE38", leading_empty_str)),
+      entry("leading_empty_arr", tlv("AE38", leading_empty_arr)),
+      entry("middle_null", tlv("AE38", middle_null)),
+      entry("trailing_null", tlv("AE38", trailing_null)),
+  });
+  auto dicts = attribute_dicts_for(named_dict("dynamic_attributes", entries));
+  auto props = stringify_attr_dict(dicts.at("dynamic_attributes"));
+  EXPECT_EQ(props.at("leading_null"), ",x");
+  EXPECT_EQ(props.at("two_nulls"), ",");
+  EXPECT_EQ(props.at("leading_empty_str"), ",x");
+  EXPECT_EQ(props.at("leading_empty_arr"), ",x");
+  EXPECT_EQ(props.at("middle_null"), "1,,x");
+  EXPECT_EQ(props.at("trailing_null"), "x,");
+}
+
 TEST(Geometry, AttributeDictionariesLeaveUnrecognizedValueTagAsNull) {
   // A type tag this decoder doesn't (yet) know is left as Null rather than
   // misinterpreted - safer than a wrong guess.
@@ -291,6 +333,23 @@ TEST(Geometry, AttributeDictionariesLeaveUnrecognizedValueTagAsNull) {
       named_dict("fbd-einfo", entry("mystery", tlv("EE99", ByteBuffer{0x01, 0x02}))));
   EXPECT_EQ(dicts.at("fbd-einfo").at("mystery").kind, ParsedAttribute::Kind::Null);
   EXPECT_EQ(dicts.at("fbd-einfo").at("mystery").to_string(), "");
+}
+
+TEST(Geometry, ExtractsTheFromPositionOfAVffConstructionPoint) {
+  using test::f64s;
+  auto builder = geometry(concat({
+      tlv("9213", concat({tlv("6C42", concat({tlv("6D42", f64s({-10, 40, 0})),
+                                              tlv("6E42", f64s({20, 25, 0})), tlv("6F42", {1})})),
+                          // From the origin: a zero from position, but still drawn as a line.
+                          tlv("6C42", concat({tlv("6D42", f64s({-10, 25, 0})),
+                                              tlv("6E42", f64s({0, 0, 0})), tlv("6F42", {1})}))})),
+  }));
+  ASSERT_EQ(builder.construction_points.size(), 2u);
+  EXPECT_TRUE(builder.construction_points[0].display_as_line);
+  EXPECT_NEAR(builder.construction_points[0].from_position[0], 20.0, 1e-9);
+  EXPECT_NEAR(builder.construction_points[0].from_position[1], 25.0, 1e-9);
+  EXPECT_TRUE(builder.construction_points[1].display_as_line);
+  EXPECT_NEAR(builder.construction_points[1].from_position[0], 0.0, 1e-9);
 }
 
 TEST(Geometry, ExtractsVffConstructionPointAndLine) {
@@ -302,6 +361,8 @@ TEST(Geometry, ExtractsVffConstructionPointAndLine) {
                           tlv("6942", tlv("6A42", f64s({0, 0, 4, 0, 0, 1, -1e30, 1e30})))})),
   }));
   ASSERT_EQ(builder.construction_points.size(), 1u);
+  // A clear 6F42 flag: not drawn as a line.
+  EXPECT_FALSE(builder.construction_points[0].display_as_line);
   EXPECT_NEAR(builder.construction_points[0].position[0], 1.0, 1e-9);
   EXPECT_NEAR(builder.construction_points[0].position[1], 2.0, 1e-9);
   EXPECT_NEAR(builder.construction_points[0].position[2], 3.0, 1e-9);

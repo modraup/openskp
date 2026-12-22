@@ -10,7 +10,7 @@ import pathlib
 import struct
 from typing import Union
 
-from ..scene import Scene
+from ..scene import Scene, world_positions
 
 
 def _get_material_rgba(scene: Scene, mat_idx: int) -> tuple[int, int, int, int]:
@@ -37,8 +37,8 @@ def to_ply_ascii(scene: Scene) -> str:
     Returns:
         The formatted ASCII PLY text string.
     """
-    total_vertices = sum(len(p.positions) // 3 for p in scene.glb_primitives)
-    total_faces = sum(len(p.indices) // 3 for p in scene.glb_primitives)
+    total_vertices = sum(len(world_positions(p)) // 3 for p in scene.surface_primitives)
+    total_faces = sum(len(p.indices) // 3 for p in scene.surface_primitives)
 
     lines: list[str] = [
         "ply",
@@ -62,13 +62,14 @@ def to_ply_ascii(scene: Scene) -> str:
         "end_header",
     ]
 
-    for prim in scene.glb_primitives:
+    for prim in scene.surface_primitives:
+        positions = world_positions(prim)
         r, g, b, a = _get_material_rgba(scene, prim.material_index)
-        vert_count = len(prim.positions) // 3
+        vert_count = len(positions) // 3
         for i in range(vert_count):
-            px = prim.positions[i * 3]
-            py = prim.positions[i * 3 + 1]
-            pz = prim.positions[i * 3 + 2]
+            px = positions[i * 3]
+            py = positions[i * 3 + 1]
+            pz = positions[i * 3 + 2]
 
             nx = prim.normals[i * 3] if i * 3 < len(prim.normals) else 0.0
             ny = prim.normals[i * 3 + 1] if i * 3 + 1 < len(prim.normals) else 0.0
@@ -82,7 +83,8 @@ def to_ply_ascii(scene: Scene) -> str:
             )
 
     vert_offset = 0
-    for prim in scene.glb_primitives:
+    for prim in scene.surface_primitives:
+        positions = world_positions(prim)
         tri_count = len(prim.indices) // 3
         for i in range(tri_count):
             i0 = prim.indices[i * 3] + vert_offset
@@ -90,7 +92,7 @@ def to_ply_ascii(scene: Scene) -> str:
             i2 = prim.indices[i * 3 + 2] + vert_offset
             lines.append(f"3 {i0} {i1} {i2}")
 
-        vert_offset += len(prim.positions) // 3
+        vert_offset += len(positions) // 3
 
     return "\n".join(lines) + "\n"
 
@@ -104,8 +106,8 @@ def to_ply_binary(scene: Scene) -> bytes:
     Returns:
         The packed Little-Endian Binary PLY byte array.
     """
-    total_vertices = sum(len(p.positions) // 3 for p in scene.glb_primitives)
-    total_faces = sum(len(p.indices) // 3 for p in scene.glb_primitives)
+    total_vertices = sum(len(world_positions(p)) // 3 for p in scene.surface_primitives)
+    total_faces = sum(len(p.indices) // 3 for p in scene.surface_primitives)
 
     header = (
         f"ply\n"
@@ -131,13 +133,14 @@ def to_ply_binary(scene: Scene) -> bytes:
 
     chunks: list[bytes] = [header]
 
-    for prim in scene.glb_primitives:
+    for prim in scene.surface_primitives:
+        positions = world_positions(prim)
         r, g, b, a = _get_material_rgba(scene, prim.material_index)
-        vert_count = len(prim.positions) // 3
+        vert_count = len(positions) // 3
         for i in range(vert_count):
-            px = prim.positions[i * 3]
-            py = prim.positions[i * 3 + 1]
-            pz = prim.positions[i * 3 + 2]
+            px = positions[i * 3]
+            py = positions[i * 3 + 1]
+            pz = positions[i * 3 + 2]
 
             nx = prim.normals[i * 3] if i * 3 < len(prim.normals) else 0.0
             ny = prim.normals[i * 3 + 1] if i * 3 + 1 < len(prim.normals) else 0.0
@@ -152,7 +155,7 @@ def to_ply_binary(scene: Scene) -> bytes:
             chunks.append(vert_bytes)
 
     vert_offset = 0
-    for prim in scene.glb_primitives:
+    for prim in scene.surface_primitives:
         tri_count = len(prim.indices) // 3
         for i in range(tri_count):
             i0 = prim.indices[i * 3] + vert_offset
@@ -162,7 +165,7 @@ def to_ply_binary(scene: Scene) -> bytes:
             face_bytes = struct.pack("<B3i", 3, i0, i1, i2)
             chunks.append(face_bytes)
 
-        vert_offset += len(prim.positions) // 3
+        vert_offset += len(positions) // 3
 
     return b"".join(chunks)
 

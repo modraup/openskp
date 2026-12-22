@@ -320,10 +320,16 @@ class TestSceneCurveSets:
     """End to end: a real file's loose edges arrive in the scene."""
 
     def test_a_classic_file_bakes_its_loose_edges(self):
+        # capilla_quiroz_v17 has 20 loose edges total: 1 hidden at ROOT, 19 visible.
         sc = SkpFile.open(str(CAPILLA)).build_scene()
-        assert len(sc.curve_sets) == 20
+        assert len(sc.curve_sets) == 19
         assert all(len(cs.points_m) == 2 for cs in sc.curve_sets)
         assert all(cs.closed is False and cs.arc is None for cs in sc.curve_sets)
+
+        sc_all = SkpFile.open(str(CAPILLA)).build_scene(include_hidden=True)
+        assert len(sc_all.curve_sets) == 20
+        assert all(len(cs.points_m) == 2 for cs in sc_all.curve_sets)
+        assert all(cs.closed is False and cs.arc is None for cs in sc_all.curve_sets)
 
     def test_root_runs_are_named_from_layer_and_sequence(self):
         # Loose geometry at the model root has no name in the file at all -
@@ -333,10 +339,17 @@ class TestSceneCurveSets:
         # invention so a consumer cannot read it as the author's.
         sc = SkpFile.open(str(CAPILLA)).build_scene()
         root = [cs for cs in sc.curve_sets if cs.path == "ROOT"]
-        assert len(root) == 5
+        assert len(root) == 4
         assert sorted(cs.name for cs in root) == [f"Layer0_{i}"
-                                                  for i in range(1, 6)]
+                                                  for i in range(1, 5)]
         assert all(cs.name_is_generated for cs in root)
+
+        sc_all = SkpFile.open(str(CAPILLA)).build_scene(include_hidden=True)
+        root_all = [cs for cs in sc_all.curve_sets if cs.path == "ROOT"]
+        assert len(root_all) == 5
+        assert sorted(cs.name for cs in root_all) == [f"Layer0_{i}"
+                                                      for i in range(1, 6)]
+        assert all(cs.name_is_generated for cs in root_all)
 
     def test_runs_inside_a_component_keep_the_real_name(self):
         sc = SkpFile.open(str(CAPILLA)).build_scene()
@@ -347,16 +360,34 @@ class TestSceneCurveSets:
         assert not any(cs.name_is_generated for cs in inner)
 
     def test_an_edge_layer_reaches_the_curve_set(self):
-        # gondola's layer 43 resolves to "Gondulas Laterais" and 1102 of its
-        # edges sit on it. This is the whole point of surfacing edge_layers:
-        # without it every run falls back to the layer it inherited, and a
-        # curve-only model - which has no faces to carry a layer either - has
-        # no type signal at all.
-        sc = SkpFile.open(str(GONDOLA)).build_scene()
+        # gondola's layer 43 resolves to "Gondulas Laterais". Of its 4,105
+        # definition-level loose edges, 3,734 are hidden (3,722 in (3D)shelf2B,
+        # instanced 14x, plus 12 at ROOT) and 371 are visible (366 in
+        # (3D)shelf2B -> 5,124 baked on "Gondulas Laterais", plus 5 -> 6 baked
+        # on Layer0). Hidden loose edges stay out by default and come back with
+        # include_hidden=True.
+        sf = SkpFile.open(str(GONDOLA))
+        sc = sf.build_scene()
         assert {cs.layer for cs in sc.curve_sets} == {"Gondulas Laterais",
                                                       "Layer0"}
+        assert len(sc.curve_sets) == 5130
         assert sum(1 for cs in sc.curve_sets
+                   if cs.layer == "Gondulas Laterais") == 5124
+
+        sc_all = sf.build_scene(include_hidden=True)
+        assert len(sc_all.curve_sets) == 57250
+        assert sum(1 for cs in sc_all.curve_sets
                    if cs.layer == "Gondulas Laterais") == 57232
+
+        inst = sf.build_instanced_scene()
+        assert len(inst.curve_resources) == 3
+        assert sum(len(r.curves) for r in inst.curve_resources) == 371
+        assert inst.scene_hierarchy.curve_resource_id is None
+
+        inst_all = sf.build_instanced_scene(include_hidden=True)
+        assert len(inst_all.curve_resources) == 4
+        assert sum(len(r.curves) for r in inst_all.curve_resources) == 4105
+        assert inst_all.scene_hierarchy.curve_resource_id is not None
 
     def test_curve_sets_are_a_cost_lever_only(self):
         # On a model that has both solids and curves, turning the curve sets
@@ -369,3 +400,124 @@ class TestSceneCurveSets:
         assert off.curve_sets == []
         assert len(on.glb_primitives) == len(off.glb_primitives)
         assert list(on.mesh_index) == list(off.mesh_index)
+
+    def test_mirrored_placement_preserves_analytic_arc(self):
+        b = _FakeBuilder()
+        b.edge_curves = {1: 17}
+        b.arc_curves = {17: _frame(RADIUS_IN, math.pi / 2)}
+        mirror = [-1, 0, 0, 0, 1, 0, 0, 0, 1, 10, 0, 0, 1]
+        pts = [
+            (
+                round((-RADIUS_IN * math.cos(t) + 10.0) * INCHES_TO_M, 6),
+                0.0,
+                round(-RADIUS_IN * math.sin(t) * INCHES_TO_M, 6),
+            )
+            for t in (0.0, math.pi / 8, math.pi / 4, 3 * math.pi / 8, math.pi / 2)
+        ]
+        arc = scene._solve_run_arc(b, [1], mirror, pts, False)
+        assert arc is not None
+        assert arc["segments"] == [(0, 1, 2)]
+        expected_mid = (
+            (-RADIUS_IN * math.cos(math.pi / 4) + 10.0) * INCHES_TO_M,
+            0.0,
+            -RADIUS_IN * math.sin(math.pi / 4) * INCHES_TO_M,
+        )
+        assert math.dist(arc["points"][1], expected_mid) < 1e-6
+
+    def test_curve_resources_deduplicate_by_effective_layer_and_respect_own_tag(self, tmp_path):
+        from openskp import create
+
+        w = create()
+        wood = w.add_layer("Wood")
+        layer_a = w.add_layer("LayerA")
+        layer_b = w.add_layer("LayerB")
+        with w.add_component_definition("WoodWithCurve") as d:
+            d.add_face([(0, 0, 0), (2, 0, 0), (2, 2, 0), (0, 2, 0)], layer=wood)
+            d.add_polyline([(0, 3, 0), (2, 3, 0)])
+        w.add_instance(d, name="OnLayer0")
+        w.add_instance(d, name="OnWood", layer=wood, translation=(5, 0, 0))
+        w.add_instance(d, name="OnA", layer=layer_a, translation=(10, 0, 0))
+        w.add_instance(d, name="OnB", layer=layer_b, translation=(15, 0, 0))
+
+        out = tmp_path / "curve_eff_layer.skp"
+        w.save(out)
+        inst = SkpFile.open(str(out)).build_instanced_scene()
+        assert len(inst.curve_resources) == 3
+        nodes = {n.name: n for n in inst.scene_hierarchy.children}
+        assert nodes["OnLayer0"].curve_resource_id == nodes["OnWood"].curve_resource_id
+        by_id = {cr.id: cr for cr in inst.curve_resources}
+        assert by_id[nodes["OnLayer0"].curve_resource_id].curves[0].layer == "Wood"
+        assert by_id[nodes["OnA"].curve_resource_id].curves[0].layer == "LayerA"
+        assert by_id[nodes["OnB"].curve_resource_id].curves[0].layer == "LayerB"
+
+    @pytest.mark.parametrize("use_vff", [False, True])
+    def test_hidden_loose_edges_follow_include_hidden_rule(self, tmp_path, use_vff):
+        from openskp import create, create_vff
+
+        w = create_vff() if use_vff else create()
+        # Component with ONLY a hidden loose edge
+        with w.add_component_definition("HiddenOnly") as d_hid:
+            d_hid.add_polyline([(0, 0, 0), (5, 0, 0)], hidden_edges=True)
+
+        # Component with both visible and hidden loose edges
+        with w.add_component_definition("Mixed") as d_mix:
+            d_mix.add_polyline([(0, 0, 0), (5, 0, 0)])
+            d_mix.add_polyline([(0, 5, 0), (5, 5, 0)], hidden_edges=True)
+
+        # Root: 1 visible, 1 hidden, 1 soft (visible), 1 smooth (visible)
+        w.add_polyline([(0, 0, 0), (10, 0, 0)])
+        w.add_polyline([(0, 10, 0), (10, 10, 0)], hidden_edges=True)
+        w.add_polyline([(0, 20, 0), (10, 20, 0)], soft_edges=True)
+        w.add_polyline([(0, 30, 0), (10, 30, 0)], smooth_edges=True)
+        w.add_instance(d_hid, name="HiddenInst")
+        w.add_instance(d_mix, name="MixedInst", translation=(20, 0, 0))
+
+        out = tmp_path / ("hidden_vff.skp" if use_vff else "hidden_classic.skp")
+        w.save(out)
+
+        sf = SkpFile.open(str(out))
+        sc = sf.build_scene()
+        sc_all = sf.build_scene(include_hidden=True)
+        # Default omits only the 3 hidden loose edges (root + HiddenOnly + Mixed);
+        # visible, soft, and smooth loose edges remain intact.
+        assert len(sc.curve_sets) == 4
+        assert len(sc_all.curve_sets) == 7
+
+        inst = sf.build_instanced_scene()
+        inst_all = sf.build_instanced_scene(include_hidden=True)
+        assert sum(len(r.curves) for r in inst.curve_resources) == 4
+        assert sum(len(r.curves) for r in inst_all.curve_resources) == 7
+
+        nodes = {n.name: n for n in inst.scene_hierarchy.children}
+        assert nodes["HiddenInst"].curve_resource_id is None
+        assert nodes["MixedInst"].curve_resource_id is not None
+
+        nodes_all = {n.name: n for n in inst_all.scene_hierarchy.children}
+        assert nodes_all["HiddenInst"].curve_resource_id is not None
+        assert nodes_all["MixedInst"].curve_resource_id is not None
+
+    def test_partially_hidden_curve_splits_into_visible_runs(self):
+        b = _FakeBuilder(
+            edges={1: (10, 20), 2: (20, 30), 3: (30, 40)},
+            edge_curves={1: 7, 2: 7, 3: 7},
+        )
+        b.edge_flags = {1: 0x06, 2: 0x07, 3: 0x06}
+
+        vis_runs = scene._chain_loose_edges(b)
+        assert len(vis_runs) == 2
+        assert sorted(r[0] for r in vis_runs) == [[1], [3]]
+
+        all_runs = scene._chain_loose_edges(b, include_hidden=True)
+        assert len(all_runs) == 1
+        assert all_runs[0][0] == [1, 2, 3]
+
+    def test_round6_reference_checksum_matches_cross_language_ports(self):
+        assert round(-1199.8125 * INCHES_TO_M, 6) == -30.475237
+        h = 0x811C9DC5
+        for i in range(-19200, 19201):
+            v = round((i / 16.0) * INCHES_TO_M, 6)
+            um = int(round(v * 1_000_000)) & 0xFFFFFFFF
+            for shift in (0, 8, 16, 24):
+                h = ((h ^ ((um >> shift) & 0xFF)) * 0x01000193) & 0xFFFFFFFF
+        assert h == 0xFB8548AF
+

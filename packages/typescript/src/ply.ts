@@ -1,7 +1,7 @@
-import { SkpScene } from './model';
+import { SkpScene, getSurfacePrimitives, worldPositions } from './model';
+import { nodeFs, nodePath } from './node-builtins';
 
 declare const process: any;
-declare const require: any;
 
 function getMaterialRGBA(
   scene: SkpScene,
@@ -36,10 +36,11 @@ export function toPLYAscii(scene: SkpScene): string {
     throw new Error('toPLYAscii requires a valid SkpScene instance');
   }
 
+  const prims = getSurfacePrimitives(scene);
   let totalVertices = 0;
   let totalFaces = 0;
 
-  for (const prim of scene.glbPrimitives) {
+  for (const prim of prims) {
     totalVertices += Math.floor(prim.positions.length / 3);
     totalFaces += Math.floor(prim.indices.length / 3);
   }
@@ -66,13 +67,14 @@ export function toPLYAscii(scene: SkpScene): string {
     'end_header',
   ];
 
-  for (const prim of scene.glbPrimitives) {
+  for (const prim of prims) {
+    const positions = worldPositions(prim);
     const [r, g, b, a] = getMaterialRGBA(scene, prim.materialIndex);
-    const vertCount = Math.floor(prim.positions.length / 3);
+    const vertCount = Math.floor(positions.length / 3);
     for (let i = 0; i < vertCount; i++) {
-      const px = prim.positions[i * 3].toFixed(6);
-      const py = prim.positions[i * 3 + 1].toFixed(6);
-      const pz = prim.positions[i * 3 + 2].toFixed(6);
+      const px = positions[i * 3].toFixed(6);
+      const py = positions[i * 3 + 1].toFixed(6);
+      const pz = positions[i * 3 + 2].toFixed(6);
 
       const nx = (i * 3 < prim.normals.length ? prim.normals[i * 3] : 0).toFixed(6);
       const ny = (i * 3 + 1 < prim.normals.length ? prim.normals[i * 3 + 1] : 0).toFixed(6);
@@ -86,7 +88,7 @@ export function toPLYAscii(scene: SkpScene): string {
   }
 
   let vertOffset = 0;
-  for (const prim of scene.glbPrimitives) {
+  for (const prim of prims) {
     const triCount = Math.floor(prim.indices.length / 3);
     for (let i = 0; i < triCount; i++) {
       const i0 = prim.indices[i * 3] + vertOffset;
@@ -111,10 +113,11 @@ export function toPLYBinary(scene: SkpScene): Uint8Array {
     throw new Error('toPLYBinary requires a valid SkpScene instance');
   }
 
+  const prims = getSurfacePrimitives(scene);
   let totalVertices = 0;
   let totalFaces = 0;
 
-  for (const prim of scene.glbPrimitives) {
+  for (const prim of prims) {
     totalVertices += Math.floor(prim.positions.length / 3);
     totalFaces += Math.floor(prim.indices.length / 3);
   }
@@ -155,13 +158,14 @@ export function toPLYBinary(scene: SkpScene): Uint8Array {
 
   let offset = headerBytes.length;
 
-  for (const prim of scene.glbPrimitives) {
+  for (const prim of prims) {
+    const positions = worldPositions(prim);
     const [r, g, b, a] = getMaterialRGBA(scene, prim.materialIndex);
-    const vertCount = Math.floor(prim.positions.length / 3);
+    const vertCount = Math.floor(positions.length / 3);
     for (let i = 0; i < vertCount; i++) {
-      const px = prim.positions[i * 3];
-      const py = prim.positions[i * 3 + 1];
-      const pz = prim.positions[i * 3 + 2];
+      const px = positions[i * 3];
+      const py = positions[i * 3 + 1];
+      const pz = positions[i * 3 + 2];
 
       const nx = i * 3 < prim.normals.length ? prim.normals[i * 3] : 0;
       const ny = i * 3 + 1 < prim.normals.length ? prim.normals[i * 3 + 1] : 0;
@@ -191,7 +195,7 @@ export function toPLYBinary(scene: SkpScene): Uint8Array {
   }
 
   let vertOffset = 0;
-  for (const prim of scene.glbPrimitives) {
+  for (const prim of prims) {
     const triCount = Math.floor(prim.indices.length / 3);
     for (let i = 0; i < triCount; i++) {
       const i0 = prim.indices[i * 3] + vertOffset;
@@ -225,8 +229,8 @@ export function exportPLY(
   options?: { binary?: boolean }
 ): void {
   if (typeof process !== 'undefined' && process.versions && process.versions.node) {
-    const fs = require('fs');
-    const path = require('path');
+    const fs = nodeFs();
+    const path = nodePath();
     const binary = options?.binary ?? false;
 
     const dir = path.dirname(outputPath);

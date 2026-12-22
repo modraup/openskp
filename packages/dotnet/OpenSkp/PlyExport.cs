@@ -47,9 +47,10 @@ namespace OpenSkp
         {
             if (scene == null) throw new ArgumentNullException(nameof(scene));
 
+            var surfacePrimitives = scene.SurfacePrimitives;
             int totalVertices = 0;
             int totalFaces = 0;
-            foreach (var prim in scene.GlbPrimitives)
+            foreach (var prim in surfacePrimitives)
             {
                 totalVertices += prim.Positions.Length / 3;
                 totalFaces += prim.Indices.Length / 3;
@@ -76,15 +77,16 @@ namespace OpenSkp
             sb.Append("property list uchar int vertex_indices").Append('\n');
             sb.Append("end_header").Append('\n');
 
-            foreach (var prim in scene.GlbPrimitives)
+            foreach (var prim in surfacePrimitives)
             {
+                double[] positions = Scene.WorldPositions(prim);
                 var (r, g, b, a) = GetMaterialRgba(scene, prim.MaterialIndex);
-                int vertCount = prim.Positions.Length / 3;
+                int vertCount = positions.Length / 3;
                 for (int i = 0; i < vertCount; i++)
                 {
-                    string px = prim.Positions[i * 3].ToString("F6", CultureInfo.InvariantCulture);
-                    string py = prim.Positions[i * 3 + 1].ToString("F6", CultureInfo.InvariantCulture);
-                    string pz = prim.Positions[i * 3 + 2].ToString("F6", CultureInfo.InvariantCulture);
+                    string px = positions[i * 3].ToString("F6", CultureInfo.InvariantCulture);
+                    string py = positions[i * 3 + 1].ToString("F6", CultureInfo.InvariantCulture);
+                    string pz = positions[i * 3 + 2].ToString("F6", CultureInfo.InvariantCulture);
 
                     float nxVal = (i * 3 < prim.Normals.Length) ? prim.Normals[i * 3] : 0.0f;
                     float nyVal = (i * 3 + 1 < prim.Normals.Length) ? prim.Normals[i * 3 + 1] : 0.0f;
@@ -105,7 +107,7 @@ namespace OpenSkp
             }
 
             int vertOffset = 0;
-            foreach (var prim in scene.GlbPrimitives)
+            foreach (var prim in surfacePrimitives)
             {
                 int triCount = prim.Indices.Length / 3;
                 for (int i = 0; i < triCount; i++)
@@ -130,9 +132,10 @@ namespace OpenSkp
         {
             if (scene == null) throw new ArgumentNullException(nameof(scene));
 
+            var surfacePrimitives = scene.SurfacePrimitives;
             int totalVertices = 0;
             int totalFaces = 0;
-            foreach (var prim in scene.GlbPrimitives)
+            foreach (var prim in surfacePrimitives)
             {
                 totalVertices += prim.Positions.Length / 3;
                 totalFaces += prim.Indices.Length / 3;
@@ -168,15 +171,16 @@ namespace OpenSkp
 
             int offset = headerBytes.Length;
 
-            foreach (var prim in scene.GlbPrimitives)
+            foreach (var prim in surfacePrimitives)
             {
+                double[] positions = Scene.WorldPositions(prim);
                 var (r, g, b, a) = GetMaterialRgba(scene, prim.MaterialIndex);
-                int vertCount = prim.Positions.Length / 3;
+                int vertCount = positions.Length / 3;
                 for (int i = 0; i < vertCount; i++)
                 {
-                    float px = prim.Positions[i * 3];
-                    float py = prim.Positions[i * 3 + 1];
-                    float pz = prim.Positions[i * 3 + 2];
+                    float px = (float)positions[i * 3];
+                    float py = (float)positions[i * 3 + 1];
+                    float pz = (float)positions[i * 3 + 2];
 
                     float nx = (i * 3 < prim.Normals.Length) ? prim.Normals[i * 3] : 0.0f;
                     float ny = (i * 3 + 1 < prim.Normals.Length) ? prim.Normals[i * 3 + 1] : 0.0f;

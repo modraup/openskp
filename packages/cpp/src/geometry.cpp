@@ -59,17 +59,6 @@ static std::string text(const ByteBuffer& p) {
   return {reinterpret_cast<const char*>(p.data()), p.size()};
 }
 
-static std::string hex(const ByteBuffer& p) {
-  static char h[] = "0123456789ABCDEF";
-  std::string s;
-  s.reserve(p.size() * 2);
-  for (auto b : p) {
-    s += h[b >> 4];
-    s += h[b & 15];
-  }
-  return s;
-}
-
 static const ByteBuffer* flat_find(const std::vector<std::pair<std::string, ByteBuffer>>& s,
                                    const std::string& t) {
   for (auto& v : s)
@@ -149,7 +138,8 @@ static bool is_prop_container_tag(const std::string& t) {
 // AA38 is a native boolean: one byte, 0/1. It was not in that table, but a
 // SketchUp 2024 file with `face.set_attribute("d", "k", true)` stores exactly
 // that (`A438 { AA38 01 }`); it used to decode as Null. Length keeps its own
-// kind so it can be written back as a Length. No time_t tag has been seen.
+// kind so it can be written back as a Length. AC38 is a time (u32 Unix seconds,
+// the counterpart of the classic type 9), kept as an integer like there.
 //
 // Python's SkpModel.Instance.attribute_dictionaries keeps these native
 // types (`int`/`float`/`None`/3-tuple/list). C++ used to decode AND
@@ -183,6 +173,9 @@ static ParsedAttribute decode_a438_value(const ByteBuffer& p, size_t a, size_t z
   if (tag == "A738" && sz - sa == 4) {
     return ParsedAttribute::from_integer(read_i32(p, sa));
   }
+  if (tag == "AC38" && sz - sa == 4) {
+    return ParsedAttribute::from_integer(static_cast<std::int64_t>(read_u32(p, sa)));
+  }
   if ((tag == "B438" || tag == "B538") && sz - sa == 24) {
     return ParsedAttribute::from_vec({read_f64(p, sa), read_f64(p, sa + 8), read_f64(p, sa + 16)});
   }
@@ -212,14 +205,14 @@ static void extract_attribute_dictionaries(const ByteBuffer& p, ParsedAttrDictio
   std::function<void(size_t, size_t, ParsedAttrDict&, int)> extract_entries;
   extract_entries = [&](size_t a, size_t z, ParsedAttrDict& entries, int depth) {
     if (depth > kMaxTlvDepth) throw_tlv_too_deep("B536", a);
-    std::string key;
+    std::optional<std::string> key;
     for (auto& [tag, span] : parse_flat_spans(p, a, z)) {
       auto [sa, sz] = span;
       if (tag == "B636") {
         key = std::string(reinterpret_cast<const char*>(p.data() + sa), sz - sa);
-      } else if (tag == "A438" && !key.empty()) {
-        entries[key] = decode_a438_value(p, sa, sz);
-        key.clear();
+      } else if (tag == "A438" && key.has_value()) {
+        entries[*key] = decode_a438_value(p, sa, sz);
+        key.reset();
       } else if (is_prop_container_tag(tag)) {
         extract_entries(sa, sz, entries, depth + 1);
       }
@@ -271,10 +264,16 @@ void collect_geometry(const std::vector<TlvNode>& es, GeometryBuilder& b) {
         if (auto* drawing = find_node(e.children, "D007"))
           if (auto* attrs = find_node(drawing->children, "DC05"))
             extract_attribute_dictionaries(attrs->payload, b.edge_dictionaries[*id]);
-        for (auto& z : e.children)
-          if (z.tag == "D007")
-            for (auto& w : z.children)
-              if (w.tag == "D307" && !w.payload.empty()) b.edge_flags[*id] = w.payload[0];
+        for (auto& z : e.children) {
+          if (z.tag == "D007") {
+            for (auto& w : z.children) {
+              if (w.tag == "D307" && !w.payload.empty())
+                b.edge_flags[*id] = w.payload[0];
+              else if (w.tag == "D207" && !w.payload.empty())
+                b.edge_layers[*id] = std::to_string(parse_varint(w.payload, 0, w.payload.size()));
+            }
+          }
+        }
         // BB0B = the parent Curve's entity id (Edge#curve).
         auto* bb = find_node(e.children, "BB0B");
         if (bb && !bb->payload.empty()) {
@@ -358,7 +357,7 @@ void collect_geometry(const std::vector<TlvNode>& es, GeometryBuilder& b) {
         for (auto& x : e.children)
           if (x.tag == "AF0D" && !x.payload.empty())
             f.back_material_id = parse_varint(x.payload, 0, x.payload.size());
-        b.faces[*id] = std::move(f);
+        b.add_face(*id, std::move(f));
       }
     } else if (e.tag == "6419") {
       RawInstance i;
@@ -437,13 +436,23 @@ void collect_geometry(const std::vector<TlvNode>& es, GeometryBuilder& b) {
         b.construction_lines.push_back(std::move(cl));
       }
     } else if (e.tag == "6C42") {
-      // VFF CConstructionPoint (list `9213`): 6D42 position, 6E42 a second
-      // 3×f64 block (often zeros, not decoded), 6F42 u8.
+      // VFF CConstructionPoint (list `9213`): 6D42 position, 6E42 the from
+      // position, 6F42 u8 set when SketchUp draws the point as a line back to
+      // it (SketchUp 2027 ground truth: a Tape Measure point from the origin
+      // stores a zero 6E42 with the flag set; Ruby's add_cpoint stores zeros
+      // and a clear flag).
       auto* p = find_node(e.children, "6D42");
       if (p && p->payload.size() >= 24) {
         ConstructionPoint cp;
         cp.persistent_id = entity_id(e).value_or(0);
         cp.position = {read_f64(p->payload, 0), read_f64(p->payload, 8), read_f64(p->payload, 16)};
+        if (auto* from = find_node(e.children, "6E42"); from && from->payload.size() >= 24) {
+          cp.from_position = {read_f64(from->payload, 0), read_f64(from->payload, 8),
+                              read_f64(from->payload, 16)};
+        }
+        if (auto* flag = find_node(e.children, "6F42"); flag && !flag->payload.empty()) {
+          cp.display_as_line = flag->payload[0] != 0;
+        }
         read_guide_drawbase(e, cp);
         b.construction_points.push_back(std::move(cp));
       }
@@ -459,13 +468,13 @@ void collect_layers(const std::vector<TlvNode>& ns, std::map<EntityId, std::stri
 }
 
 void collect_layers(const std::vector<TlvNode>& ns, std::map<EntityId, std::string>& out,
-                    std::map<std::string, bool>& hidden,
-                    std::map<std::string, EntityId>& style_ids) {
+                    std::map<std::string, bool>& hidden, std::map<std::string, EntityId>& style_ids,
+                    std::map<std::string, std::string>* folder_to_name) {
   for (auto& e : ns) {
     if (e.tag == "993A") {
       for (auto& c : e.children)
         if (c.tag == "8C3C") {
-          const TlvNode *d = nullptr, *n = nullptr, *h = nullptr, *s = nullptr;
+          const TlvNode *d = nullptr, *n = nullptr, *h = nullptr, *s = nullptr, *m = nullptr;
           for (auto& x : c.children) {
             if (x.tag == "DC05")
               d = &x;
@@ -473,22 +482,30 @@ void collect_layers(const std::vector<TlvNode>& ns, std::map<EntityId, std::stri
               n = &x;
             else if (x.tag == "8E3C")
               h = &x;
-            else if (x.tag == "903C")
+            else if (x.tag == "913C")
               s = &x;
+            else if (x.tag == "8F3C")
+              m = &x;
           }
           if (d && n && !d->payload.empty()) {
             const std::string name = text(n->payload);
             out[dc_id(d->payload)] = name;
+            if (folder_to_name && m && !m->payload.empty()) {
+              for (auto& rec : parse_flat(m->payload))
+                if (rec.first == "C832")
+                  for (auto& inner : parse_flat(rec.second))
+                    if (inner.first == "CC32") (*folder_to_name)[text(inner.second)] = name;
+            }
             if (h && !h->payload.empty()) hidden[name] = h->payload[0] == 1;
-            if (s && s->payload.size() >= 4) {
-              const auto sid = read_u32(s->payload, 0);
-              if (sid) style_ids[name] = static_cast<EntityId>(sid);
+            if (s && !s->payload.empty()) {
+              const auto sid = dc_id(s->payload);
+              if (sid) style_ids[name] = sid;
             }
           }
         }
       continue;
     }
-    collect_layers(e.children, out, hidden, style_ids);
+    collect_layers(e.children, out, hidden, style_ids, folder_to_name);
   }
 }
 

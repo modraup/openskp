@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'glb_textures.dart' show SkpImageCodec, resolveGltfTextures;
+import 'observability.dart' show SkpLogLevel;
 import 'scene.dart';
 
 /// glTF's chunk-length fields are uint32 - a GLB file's total size (and
@@ -23,17 +25,29 @@ const int _glbSizeLimit = 0xFFFFFFFF;
 /// matching every other language's exporter: photographic textures can
 /// multiply the file size, and the geometry alone is what most callers
 /// are after.
-Uint8List toGlb(Scene scene, {bool textures = false}) {
+///
+/// [imageCodec]: optional synchronous [SkpImageCodec] used to decode and
+/// re-encode colorized JPEG textures at quality 95 when [textures] is `true`
+/// (colorized PNG textures are baked natively via `package:archive`).
+///
+/// [onLog]: optional callback receiving warnings (for example, when a
+/// non-PNG/JPEG texture kept via `ParseOptions(originalTextures: true)` is
+/// omitted from the GLB).
+Uint8List toGlb(
+  Scene scene, {
+  bool textures = false,
+  SkpImageCodec? imageCodec,
+  void Function(SkpLogLevel level, String message)? onLog,
+}) {
   final prims = scene.glbPrimitives;
   final rawMaterials = scene.gltfMaterials;
-  final sceneTextures = textures ? scene.textures : <SceneTexture>[];
-
-  // Materials always reference textures by index (buildScene() sets that
-  // up unconditionally); embedding the actual image bytes is the opt-in
-  // part. When not embedding, strip the reference so a strict glTF reader
-  // never sees a baseColorTexture pointing at a textures[] array that was
-  // never written - a copy, never mutating the Scene the caller owns.
-  final materials = textures ? rawMaterials : _stripTextureRefs(rawMaterials);
+  final (sceneTextures, materials) = resolveGltfTextures(
+    scene.textures,
+    rawMaterials,
+    textures,
+    onLog,
+    imageCodec,
+  );
 
   _validateScene(prims, materials);
 
@@ -78,8 +92,10 @@ Uint8List toGlb(Scene scene, {bool textures = false}) {
     }
 
     final uvByteOffset = byteOffset;
-    for (final v in prim.uvs) {
-      binaryBuffer.setFloat32(byteOffset, v, Endian.little);
+    for (var i = 0; i < prim.uvs.length; i++) {
+      // glTF's V runs down the image, SketchUp's up.
+      final v = prim.uvs[i];
+      binaryBuffer.setFloat32(byteOffset, i.isOdd ? 1.0 - v : v, Endian.little);
       byteOffset += 4;
     }
 
@@ -211,19 +227,44 @@ Uint8List toGlb(Scene scene, {bool textures = false}) {
   }
 
   final gltfMeshes = <Map<String, dynamic>>[];
+  final gltfNodes = <Map<String, dynamic>>[];
+  final rootNodeIndices = <int>[];
   if (gltfPrimitives.isNotEmpty) {
-    gltfMeshes.add({'primitives': gltfPrimitives});
+    // Group primitives by their per-mesh origin (preserving encounter order).
+    // When every primitive sits near the world origin ((0, 0, 0)), this emits
+    // the exact single mesh + single untranslated node as before so near-origin
+    // GLB output stays byte-identical (openskp#834).
+    final groupIdxByOrigin = <(double, double, double), int>{};
+    final groups = <((double, double, double), List<Map<String, dynamic>>)>[];
+    for (var i = 0; i < gltfPrimitives.length; i++) {
+      final orig = prims[i].origin;
+      var gIdx = groupIdxByOrigin[orig];
+      if (gIdx == null) {
+        gIdx = groups.length;
+        groupIdxByOrigin[orig] = gIdx;
+        groups.add((orig, <Map<String, dynamic>>[]));
+      }
+      groups[gIdx].$2.add(gltfPrimitives[i]);
+    }
+    for (var g = 0; g < groups.length; g++) {
+      final (orig, groupPrims) = groups[g];
+      gltfMeshes.add({'primitives': groupPrims});
+      final node = <String, dynamic>{'mesh': g};
+      if (orig.$1 != 0.0 || orig.$2 != 0.0 || orig.$3 != 0.0) {
+        node['translation'] = [orig.$1, orig.$2, orig.$3];
+      }
+      gltfNodes.add(node);
+      rootNodeIndices.add(g);
+    }
   }
 
   final gltfJson = {
     'asset': {'version': '2.0', 'generator': 'OpenSKP Dart Exporter'},
     'scene': 0,
     'scenes': [
-      {'nodes': gltfMeshes.isNotEmpty ? [0] : <int>[]},
+      {'nodes': rootNodeIndices},
     ],
-    'nodes': gltfMeshes.isNotEmpty ? [
-      {'mesh': 0},
-    ] : <Map<String, dynamic>>[],
+    'nodes': gltfNodes,
     'meshes': gltfMeshes,
     'materials': materials,
     'buffers': [
@@ -242,30 +283,19 @@ Uint8List toGlb(Scene scene, {bool textures = false}) {
   return _createGlb(gltfJson, bufferBytes);
 }
 
-/// Materials with every `baseColorTexture` reference removed - a copy,
-/// never mutating the input. Used when not embedding images, so a strict
-/// glTF reader never sees a reference into a textures[] array that was
-/// never written.
-List<Map<String, dynamic>> _stripTextureRefs(List<Map<String, dynamic>> materials) {
-  final needsCopy = materials.any((m) {
-    final pbr = m['pbrMetallicRoughness'] as Map<String, dynamic>?;
-    return pbr != null && pbr.containsKey('baseColorTexture');
-  });
-  if (!needsCopy) return materials;
-
-  return materials.map((m) {
-    final pbr = m['pbrMetallicRoughness'] as Map<String, dynamic>?;
-    if (pbr == null || !pbr.containsKey('baseColorTexture')) return m;
-    final newPbr = Map<String, dynamic>.from(pbr)..remove('baseColorTexture');
-    return Map<String, dynamic>.from(m)..['pbrMetallicRoughness'] = newPbr;
-  }).toList();
-}
-
 /// Serializes a baked [Scene] to GLB and writes it to [path]. Does not
 /// create missing parent directories - matching the C++ and .NET ports'
 /// export_glb/ExportGlb.
-void exportGlb(Scene scene, String path, {bool textures = false}) {
-  File(path).writeAsBytesSync(toGlb(scene, textures: textures));
+void exportGlb(
+  Scene scene,
+  String path, {
+  bool textures = false,
+  SkpImageCodec? imageCodec,
+  void Function(SkpLogLevel level, String message)? onLog,
+}) {
+  File(path).writeAsBytesSync(
+    toGlb(scene, textures: textures, imageCodec: imageCodec, onLog: onLog),
+  );
 }
 
 void _validateScene(List<GlbPrimitive> prims, List<Map<String, dynamic>> materials) {

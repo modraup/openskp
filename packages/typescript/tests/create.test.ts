@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { create, SkpWriteError, _internal, Point3 } from '../src/create';
-import { parseSkp, buildScene } from '../src/index';
+import { parseSkp, buildScene, openExisting, toTypeScriptCode, computeFaceUv, faceUvBasis } from '../src/index';
+import { walk } from '../src/legacy';
 
 /**
  * Tests for create.ts - the from-scratch legacy (v17) .skp writer, ported
@@ -114,12 +115,11 @@ describe('Builder errors', () => {
 describe('Single face', () => {
   it('matches the ground-truth byte size Python confirmed against a real SDK-authored file', () => {
     // Mirrors Python's test_create.py TestSingleFace.test_matches_ground_truth_byte_size:
-    // a single SQUARE face against the (byte-identical) blank scaffold produces
-    // exactly 6149 bytes there too - this is a direct cross-language check that
-    // both writers encode the identical geometry into the identical byte count.
+    // a single SQUARE face against the (byte-identical) blank document produces
+    // 6421 bytes (6068-byte blank document + 353 bytes of face geometry).
     const builder = create();
     builder.addFace(SQUARE);
-    expect(builder.toBytes().length).toBe(6149);
+    expect(builder.toBytes().length).toBe(6421);
   });
 
   it('self-parses to the expected structure', () => {
@@ -257,6 +257,45 @@ describe('Face holes', () => {
     const model = parseSkp(toBuffer(builder.toBytes()));
     expect(model.root.faces[0].loops.length).toBe(3);
   });
+
+  const readBackLoops = (wall: Point3[], holes: Point3[][]): Point3[][] => {
+    const builder = create();
+    builder.addFace(wall, { holes });
+    const root = parseSkp(toBuffer(builder.toBytes())).root;
+    const edges = new Map(root.edges.map((e) => [e.id, e]));
+    const vertices = new Map(root.vertices.map((v) => [v.id, v]));
+    return root.faces[0].loops.map((loop) =>
+      loop.map(({ edgeId, orientation }) => {
+        const edge = edges.get(edgeId)!;
+        const v = vertices.get(orientation === 1 ? edge.v1Id : edge.v2Id)!;
+        return [v.x, v.y, v.z] as Point3;
+      })
+    );
+  };
+  const newellZ = (ring: Point3[]): number =>
+    ring.reduce((sum, p, i) => {
+      const q = ring[(i + 1) % ring.length];
+      return sum + (p[0] - q[0]) * (p[1] + q[1]);
+    }, 0);
+
+  // SketchUp always saves a hole wound opposite to its face's outer
+  // boundary and readers can depend on it (#815), so the writer reverses
+  // a hole passed wound the same way as the boundary.
+  it.each([
+    [false, false], [false, true], [true, false], [true, true],
+  ])('a hole is saved wound opposite to the outer boundary (wall reversed: %s, hole reversed: %s)', (flipWall, flipHole) => {
+    const wall = flipWall ? [...WALL].reverse() : WALL;
+    const window = flipHole ? [...WINDOW].reverse() : WINDOW;
+    const [outer, hole] = readBackLoops(wall, [window]);
+    expect(outer).toEqual(wall);
+    expect(hole).toHaveLength(4);
+    expect(newellZ(outer) * newellZ(hole)).toBeLessThan(0);
+  });
+
+  it('a hole already wound opposite is written unchanged', () => {
+    const opposite = [...WINDOW].reverse();
+    expect(readBackLoops(WALL, [opposite])[1]).toEqual(opposite);
+  });
 });
 
 describe('Materials', () => {
@@ -297,20 +336,30 @@ describe('Materials', () => {
     expect(() => builder.addMaterial('TooLate', [0, 0, 0])).toThrow(/before any addFace/);
   });
 
-  it('rgba with alpha round-trips, 3-channel defaults to opaque', () => {
+  it('rgba alpha below 255 becomes opacity and stores colour alpha 255; explicit opacity wins (#841)', () => {
     const builder = create();
-    const translucent = builder.addMaterial('Glass', [0, 128, 255, 128]);
+    const glass = builder.addMaterial('Glass', [170, 205, 225, 90]);
+    const explicit = builder.addMaterial('Explicit', [170, 205, 225, 90], 0.5);
     const opaque = builder.addMaterial('Solid', [10, 20, 30]);
-    builder.addFace(SQUARE, { material: translucent });
+    builder.addFace(SQUARE, { material: glass });
     builder.addFace(
       [[0, 0, 10], [100, 0, 10], [100, 100, 10], [0, 100, 10]],
+      { material: explicit }
+    );
+    builder.addFace(
+      [[0, 0, 20], [100, 0, 20], [100, 100, 20], [0, 100, 20]],
       { material: opaque }
     );
     const model = parseSkp(toBuffer(builder.toBytes()));
-    const glass = model.materials.find((m) => m.name === 'Glass')!;
-    const solid = model.materials.find((m) => m.name === 'Solid')!;
-    expect(glass.color.a).toBe(128);
-    expect(solid.color).toEqual({ r: 10, g: 20, b: 30, a: 255 });
+    const matGlass = model.materials.find((m) => m.name === 'Glass')!;
+    const matExplicit = model.materials.find((m) => m.name === 'Explicit')!;
+    const matSolid = model.materials.find((m) => m.name === 'Solid')!;
+    expect(matGlass.color).toEqual({ r: 170, g: 205, b: 225, a: 255 });
+    expect(matGlass.transparency).toBeCloseTo(90 / 255, 9);
+    expect(matExplicit.color).toEqual({ r: 170, g: 205, b: 225, a: 255 });
+    expect(matExplicit.transparency).toBeCloseTo(0.5, 9);
+    expect(matSolid.color).toEqual({ r: 10, g: 20, b: 30, a: 255 });
+    expect(matSolid.transparency).toBe(1.0);
   });
 
   it('carries opacity on a solid material (openskp#252)', () => {
@@ -519,6 +568,135 @@ describe('Attribute dicts', () => {
     const builder = create();
     expect(() => builder.addFace(SQUARE, { attributes: { flag: true as unknown as number } })).toThrow(/bool/);
   });
+
+  it('multiple attributeDicts on an instance preserve order and round-trip dynamic_attributes (openskp#285)', () => {
+    const builder = create();
+    const stud = builder.addComponentDefinition('Stud', (def) => def.addFace(SQUARE));
+    builder.addInstance(stud, {
+      attributeDicts: [
+        ['z_first', { part: 'Stud', depth: 94.92 }],
+        ['dynamic_attributes', { count: 4 }],
+        ['a_third', { guide: 1 }],
+      ],
+    });
+    const bytes = builder.toBytes();
+    const walked = walk(bytes);
+    const children = walked.root[0][2].attrs.children as [string, { name: string; entries: Record<string, unknown> }][];
+    expect(children.map(([, v]) => v.name)).toEqual(['z_first', 'dynamic_attributes', 'a_third']);
+    expect(children[0][1].entries).toEqual({ part: 'Stud', depth: 94.92 });
+    expect(children[2][1].entries).toEqual({ guide: 1 });
+    const model = parseSkp(toBuffer(bytes));
+    expect(model.root.instances[0].properties).toEqual({ count: '4' });
+  });
+
+  it('multiple attributeDicts on a group preserve order and create a real container', () => {
+    const builder = create();
+    builder.addGroup((grp) => grp.addFace(SQUARE), {
+      name: 'W-1',
+      attributeDicts: [
+        ['fbd-einfo', { depth: 15.5 }],
+        ['dynamic_attributes', { sku: 'GRP-1' }],
+        ['fbd-profile', { guide: 1 }],
+      ],
+    });
+    const bytes = builder.toBytes();
+    const walked = walk(bytes);
+    const children = walked.root[0][2].attrs.children as [string, { name: string; entries: Record<string, unknown> }][];
+    expect(children.map(([, v]) => v.name)).toEqual(['fbd-einfo', 'dynamic_attributes', 'fbd-profile']);
+    const model = parseSkp(toBuffer(bytes));
+    expect(model.root.instances[0].properties).toEqual({ sku: 'GRP-1' });
+  });
+
+  it('multiple attributeDicts work on faces, circles, definitions, and nested placements', () => {
+    const utf16Ascii = (s: string): Uint8Array => {
+      const out = new Uint8Array(s.length * 2);
+      for (let i = 0; i < s.length; i++) out[i * 2] = s.charCodeAt(i);
+      return out;
+    };
+    const containsSubarray = (haystack: Uint8Array, needle: Uint8Array): boolean => {
+      for (let i = 0; i + needle.length <= haystack.length; i++) {
+        let match = true;
+        for (let j = 0; j < needle.length; j++) {
+          if (haystack[i + j] !== needle[j]) {
+            match = false;
+            break;
+          }
+        }
+        if (match) return true;
+      }
+      return false;
+    };
+
+    const builder = create();
+    const part = builder.addComponentDefinition(
+      'Part',
+      (def) => {
+        def.addFace(SQUARE, { attributeDicts: [['def_face_a', { x: 1 }], ['def_face_b', { y: 2 }]] });
+        def.addCircle([0, 0, 10], [0, 0, 1], 5, {
+          attributeDicts: [['def_circ_a', { r: 5 }], ['def_circ_b', { seg: 24 }]],
+        });
+      },
+      { attributeDicts: [['def_meta_a', { k: 'v1' }], ['def_meta_b', { k: 'v2' }]] }
+    );
+    const assembly = builder.addComponentDefinition('Assembly', (def) => {
+      def.addInstance(part, { attributeDicts: [['nest_inst_a', { a: 1 }], ['nest_inst_b', { b: 2 }]] });
+      def.addGroupInstance(part, {
+        name: 'NestedGroup',
+        attributeDicts: [['nest_grp_a', { g: 1 }], ['nest_grp_b', { h: 2 }]],
+      });
+    });
+    builder.addInstance(assembly);
+    builder.addFace(SQUARE, { attributeDicts: [['root_face_a', { x: 1 }], ['root_face_b', { y: 2 }]] });
+    builder.addCircle([50, 50, 0], [0, 0, 1], 10, {
+      attributeDicts: [['root_circ_a', { c: 1 }], ['root_circ_b', { d: 2 }]],
+    });
+
+    const bytes = builder.toBytes();
+    for (const marker of [
+      'def_face_a', 'def_face_b', 'def_circ_a', 'def_circ_b',
+      'def_meta_a', 'def_meta_b', 'nest_inst_a', 'nest_inst_b',
+      'nest_grp_a', 'nest_grp_b', 'root_face_a', 'root_face_b',
+      'root_circ_a', 'root_circ_b',
+    ]) {
+      expect(containsSubarray(bytes, utf16Ascii(marker))).toBe(true);
+    }
+    const model = parseSkp(toBuffer(bytes));
+    expect(model.root.faces.length).toBe(2);
+    expect(model.root.instances.length).toBe(1);
+  });
+
+  it('passing both attributes and attributeDicts throws SkpWriteError', () => {
+    const builder = create();
+    const chair = builder.addComponentDefinition('Chair', (def) => def.addFace(SQUARE));
+    const both = { attributes: { a: 1 }, attributeDicts: [['b', { c: 2 }]] as const };
+    expect(() => builder.addInstance(chair, both)).toThrow(/not both/);
+    expect(() => builder.addGroup((g) => g.addFace(SQUARE), both)).toThrow(/not both/);
+    expect(() => builder.addFace(SQUARE, both)).toThrow(/not both/);
+    expect(() => builder.addCircle([0, 0, 0], [0, 0, 1], 10, both)).toThrow(/not both/);
+    expect(() => builder.addComponentDefinition('Bad', (d) => d.addFace(SQUARE), both)).toThrow(/not both/);
+    expect(() =>
+      builder.addComponentDefinition('NestBad', (d) => {
+        d.addInstance(chair, both);
+      })
+    ).toThrow(/not both/);
+    const builder2 = create();
+    const part2 = builder2.addComponentDefinition('Part2', (def) => def.addFace(SQUARE));
+    expect(() =>
+      builder2.addComponentDefinition('NestGroupBad', (d) => {
+        d.addGroupInstance(part2, both);
+      })
+    ).toThrow(/not both/);
+  });
+
+  it('empty attributeDicts behaves like no attributes', () => {
+    const builder = create();
+    const chair = builder.addComponentDefinition('Chair', (def) => def.addFace(SQUARE));
+    builder.addGroup((g) => g.addFace(SQUARE), { name: 'PlainGroup', attributeDicts: [] });
+    builder.addInstance(chair, { attributeDicts: [] });
+    const walked = walk(builder.toBytes());
+    expect(walked.root[0][2].attrs).toBeNull();
+    expect(walked.root[1][2].attrs).toEqual({ k: 'attrs', children: [] });
+  });
 });
 
 describe('Curved edges', () => {
@@ -548,6 +726,45 @@ describe('Curved edges', () => {
   it('addArc with equal start/end angle throws', () => {
     const builder = create();
     expect(() => builder.addArc([0, 0, 0], [0, 0, 1], 10, 0, 0)).toThrow(/must differ/);
+  });
+
+  it('addEdges writes separate straight edges without a curve or face', () => {
+    const b = create();
+    const layer = b.addLayer('Outline');
+    b.addEdges(SQUARE, { layer, hiddenEdges: true });
+    const bytes = b.toBytes();
+    const edges = walk(bytes).root.filter(([, name]) => name === 'CEdge');
+    expect(edges).toHaveLength(3);
+    expect(edges.every(([, , e]) => e.curve === null)).toBe(true);
+    const { root } = parseSkp(toBuffer(bytes));
+    expect(root.faces).toHaveLength(0);
+    expect(root.edges.every(e => e.layer === 'Outline' && e.hidden)).toBe(true);
+  });
+
+  it('reuses closed definition edges and preserves their flags when adding a face', () => {
+    const b = create();
+    const panel = b.addComponentDefinition('Panel', def => {
+      def.addEdges(SQUARE, { closed: true, softEdges: true, smoothEdges: true });
+      def.addEdges([SQUARE[1], SQUARE[0]], { hiddenEdges: true });
+      def.addFace(SQUARE);
+    });
+    b.addInstance(panel);
+    const model = parseSkp(toBuffer(b.toBytes()));
+    const def = [...model.definitions.values()].find(d => d.name === 'Panel')!;
+    expect(def.faces).toHaveLength(1);
+    expect(def.edges).toHaveLength(4);
+    expect(def.edges.every(e => e.soft && e.smooth && !e.hidden)).toBe(true);
+  });
+
+  it('rejects invalid edge input before starting root geometry', () => {
+    const b = create();
+    expect(() => b.addEdges([[0, 0, 0]])).toThrow(/at least 2 points/);
+    expect(() => b.addEdges([[0, 0, 0], [0, NaN, 0]])).toThrow(/finite/);
+    expect(() => b.addEdges(SQUARE, { layer: 42 })).toThrow(SkpWriteError);
+    const def = b.addComponentDefinition('Outline', d => d.addEdges(SQUARE));
+    expect(() => def.addEdges(SQUARE)).toThrow(SkpWriteError);
+    b.addInstance(def);
+    expect(parseSkp(toBuffer(b.toBytes())).root.instances).toHaveLength(1);
   });
 
   it('addPolyline self-parses as an open chain, closed=true connects the loop', () => {
@@ -872,8 +1089,10 @@ describe('Nested definitions and groups', () => {
     builder.addInstance(outer, { name: 'OuterInstance' });
 
     const scene = buildScene(toBuffer(builder.toBytes()));
-    const names = Object.values(scene.meshIndex).map((m) => m.name).sort();
+    const names = scene.surfacePrimitives!.map((p) => scene.meshIndex[p.geomName].name).sort();
     expect(names).toEqual(['LeafInstance', 'MiddleInstance', 'OuterInstance']);
+    // the back copies of the unpainted faces carry the same name
+    expect(new Set(Object.values(scene.meshIndex).map((m) => m.name))).toEqual(new Set(names));
   });
 });
 
@@ -1050,25 +1269,13 @@ describe('Large model slot boundary (real-scale)', () => {
 });
 
 describe('Scaffold integrity', () => {
-  it('the embedded scaffold has the expected length and SHA-256', async () => {
-    const { loadScaffold, SCAFFOLD_LENGTH, SCAFFOLD_SHA256 } = await import('../src/scaffold');
-    const data = loadScaffold();
-    expect(data.length).toBe(SCAFFOLD_LENGTH);
-    // Node-only (crypto module) - this test suite already runs under
-    // Node/vitest, so this is a safe, CI-covered guard against the
-    // embedded base64 silently drifting from the real file.
+  it('the built blank document has the expected length and SHA-256', async () => {
+    const { buildBlankV17, SCAFFOLD_SHA256 } = await import('../src/blank-document');
+    const doc = buildBlankV17();
+    expect(doc.data.length).toBe(6068);
     const crypto = await import('crypto');
-    const hash = crypto.createHash('sha256').update(Buffer.from(data)).digest('hex');
+    const hash = crypto.createHash('sha256').update(Buffer.from(doc.data)).digest('hex');
     expect(hash).toBe(SCAFFOLD_SHA256);
-  });
-
-  it('matches the byte-identical fixture already bundled for reader tests', async () => {
-    const fs = await import('fs');
-    const path = await import('path');
-    const { loadScaffold } = await import('../src/scaffold');
-    const fixture = fs.readFileSync(path.join(__dirname, 'fixtures', 'blank_v17.skp'));
-    const scaffold = loadScaffold();
-    expect(Array.from(scaffold)).toEqual(Array.from(fixture));
   });
 });
 
@@ -1085,11 +1292,6 @@ describe('Persistent ids', () => {
   };
 
   it('run in one sequence across materials, layers, definitions and root geometry', () => {
-    // Every section's writer used to hand out pids from 1 again, so a
-    // definition and a root instance could carry the same pid, and the header
-    // counter only grew by the material and layer count. SketchUp loads such a
-    // file and renumbers the duplicates, after which SketchUp for Web cannot
-    // save it (openskp#492).
     const builder = create();
     const red = builder.addMaterial('Rojo', [255, 0, 0, 255]);
     const layer = builder.addLayer('Estructura');
@@ -1112,27 +1314,534 @@ describe('Persistent ids', () => {
       s.definitionWriterInstance!.nextPid,
       s.geometryWriter!.nextPid,
     ];
+    expect(s.pidStart).toBe(6);
     expect(starts).toEqual([...starts].sort((x, y) => x - y));
     expect(starts[0]).toBeLessThan(starts[starts.length - 1]);
-    // the counter is the last pid handed out, and far more than materials + layers
-    expect(readCounter(data)).toBe(s.geometryWriter!.nextPid - 1);
+    // the counter is the next free pid after all sections, and far more than materials + layers
+    expect(readCounter(data)).toBe(s.geometryWriter!.nextPid);
     expect(readCounter(data)).toBeGreaterThan(s.pidStart + 2);
-    // The Python, .NET and Dart writers pin the same number for this model.
-    expect(readCounter(data)).toBe(52);
+    // All six writers pin the same number for this model.
+    expect(readCounter(data)).toBe(40);
   });
 
   it('a file with groups but no materials or layers still raises the header counter', () => {
-    // The scaffold's counter is 18; a file of two groups used ids up to 20 with
-    // the counter left at 18, and SketchUp for Web could not save it (openskp#492).
+    // The blank document's counter starts at 6; a file of two groups allocates ids 6..27
+    // (nextPid === 28).
     const builder = create();
     builder.addGroup((d) => d.addFace(SQUARE), { name: 'one' });
     builder.addGroup((d) => d.addFace(SQUARE.map(([x, y, z]): Point3 => [x + 60, y, z])), { name: 'two' });
     const data = builder.toBytes();
     const s = builder as unknown as Sections;
-    expect(readCounter(data)).toBeGreaterThan(18);
-    expect(readCounter(data)).toBe(40);
-    expect(readCounter(data)).toBe(s.geometryWriter!.nextPid - 1);
+    expect(readCounter(data)).toBeGreaterThan(6);
+    expect(readCounter(data)).toBe(28);
+    expect(readCounter(data)).toBe(s.geometryWriter!.nextPid);
     expect(s.definitionWriterInstance!.nextPid).toBeGreaterThan(s.pidStart);
     expect(s.geometryWriter!.nextPid).toBeGreaterThan(s.definitionWriterInstance!.nextPid);
+  });
+
+  it('opaque textured material writes alpha 255 and stays non-colorized', () => {
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 1, 2, 3]);
+    const builder = create();
+    const tex = builder.addTextureMaterial('Brick', png, 'tex.png');
+    builder.addFace(SQUARE, { material: tex });
+    const model = parseSkp(toBuffer(builder.toBytes()));
+    expect(model.materials.length).toBe(1);
+    expect(model.materials[0].color).toEqual({ r: 255, g: 255, b: 255, a: 255 });
+    expect(model.materials[0].colorized).toBe(false);
+  });
+});
+
+describe('Long and malformed UTF-16 attribute strings', () => {
+  it('attribute strings cross MFC length boundaries', () => {
+    for (const length of [254, 255, 256, 65533, 65534, 65535, 65536]) {
+      const builder = create();
+      const def = builder.addComponentDefinition('TextCarrier', (d) => {
+        d.addFace([
+          [0, 0, 0],
+          [1, 0, 0],
+          [0, 1, 0],
+        ]);
+      });
+      const ascii = 'x'.repeat(length);
+      const unicode = 'x'.repeat(length - 2) + '\u{1F600}';
+      builder.addInstance(def, {
+        attributes: { ascii, unicode },
+        attributeDictName: 'dynamic_attributes',
+      });
+      const model = parseSkp(toBuffer(builder.toBytes()));
+      expect(model.root.instances.length).toBe(1);
+      expect(model.root.instances[0].properties.ascii).toBe(ascii);
+      expect(model.root.instances[0].properties.unicode).toBe(unicode);
+    }
+  });
+
+  it('malformed UTF-16 attribute strings use replacement characters', () => {
+    const builder = create();
+    const def = builder.addComponentDefinition('TextCarrier', (d) => {
+      d.addFace([
+        [0, 0, 0],
+        [1, 0, 0],
+        [0, 1, 0],
+      ]);
+    });
+    builder.addInstance(def, {
+      attributes: { damaged: 'WXYZQ', intact: 'still readable' },
+      attributeDictName: 'dynamic_attributes',
+    });
+
+    const bytes = new Uint8Array(builder.toBytes());
+    const original = [0x57, 0, 0x58, 0, 0x59, 0, 0x5a, 0, 0x51, 0];
+    const malformed = [0x00, 0xdc, 0x00, 0xd8, 0x59, 0, 0x3d, 0xd8, 0x00, 0xde];
+    let start = -1;
+    for (let i = 0; i + original.length <= bytes.length; i++) {
+      if (original.every((b, j) => bytes[i + j] === b)) {
+        start = i;
+        break;
+      }
+    }
+    expect(start).toBeGreaterThanOrEqual(0);
+    bytes.set(malformed, start);
+
+    const parsed = parseSkp(toBuffer(bytes));
+    expect(parsed.root.instances.length).toBe(1);
+    expect(parsed.root.instances[0].properties.damaged).toBe('\uFFFD\uFFFDY\u{1F600}');
+    expect(parsed.root.instances[0].properties.intact).toBe('still readable');
+
+    // A trailing high surrogate cannot read into the next archive field.
+    bytes[start + 9] = 0xd8;
+    const trailing = parseSkp(toBuffer(bytes));
+    expect(trailing.root.instances.length).toBe(1);
+    expect(trailing.root.instances[0].properties.damaged).toBe('\uFFFD\uFFFDY\uFFFD\uFFFD');
+  });
+});
+
+describe('DocumentOptions, 64-bit pid counter & degenerate fan handling (#477)', () => {
+  function nativeOption(raw: Uint8Array, name: string): number {
+    const key: number[] = [0xff, 0xfe, 0xff, name.length];
+    for (let i = 0; i < name.length; i++) key.push(name.charCodeAt(i), 0);
+    let found = -1;
+    for (let i = 0; i <= raw.length - key.length; i++) {
+      let ok = true;
+      for (let j = 0; j < key.length; j++) {
+        if (raw[i + j] !== key[j]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        found = i;
+        break;
+      }
+    }
+    expect(found).toBeGreaterThanOrEqual(0);
+    const pos = found + key.length;
+    expect(raw[pos]).toBe(4);
+    return new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(pos + 1, true);
+  }
+
+  it('patches units, rendering options, and style tables without scaling geometry', () => {
+    const styleSig = [0xa0, 0x0f, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0x12, 0x34, 0x56, 0xff];
+    for (let unit = 0; unit <= 5; unit++) {
+      const builder = create();
+      builder.setDocumentOptions({
+        lengthUnit: unit,
+        lengthPrecision: 2,
+        styleItems: { 4000: 0xff563412, 1006: 0, 1007: 5 },
+      });
+      builder.addFace([[0, 0, 0], [2, 0, 0], [0, 3, 0]]);
+      const raw = builder.toBytes();
+      expect(nativeOption(raw, 'LengthUnit')).toBe(unit);
+      expect(nativeOption(raw, 'LengthFormat')).toBe(0);
+      expect(nativeOption(raw, 'LengthPrecision')).toBe(2);
+      expect(nativeOption(raw, 'AreaUnit')).toBe(unit);
+      expect(nativeOption(raw, 'VolumeUnit')).toBe(unit);
+      const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      expect(dv.getUint32(3177, true)).toBe(0xff563412);
+      expect(raw[3206]).toBe(0);
+      expect(dv.getUint32(3207, true)).toBe(5);
+
+      let matches = 0;
+      for (let i = 0; i <= raw.length - styleSig.length; i++) {
+        let ok = true;
+        for (let j = 0; j < styleSig.length; j++) {
+          if (raw[i + j] !== styleSig[j]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) matches++;
+      }
+      expect(matches).toBe(2);
+
+      const model = parseSkp(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer);
+      expect(model.root.vertices.some((v) => v.x === 2 && v.y === 0 && v.z === 0)).toBe(true);
+    }
+  });
+
+  it('rejects invalid document options, skips collinear fan wedges, and writes 64-bit pids', () => {
+    const invalid = create();
+    expect(() => invalid.setDocumentOptions({ lengthUnit: 6 })).toThrow(SkpWriteError);
+    expect(() => invalid.setDocumentOptions({ lengthPrecision: 7 })).toThrow(SkpWriteError);
+    expect(() => invalid.setDocumentOptions({ styleItems: { 1000: Number.NaN } })).toThrow(SkpWriteError);
+
+    const polygon: Point3[] = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [2, 2, 0], [0, 1, 1]];
+    for (const nested of [false, true]) {
+      const builder = create();
+      if (nested) {
+        const def = builder.addComponentDefinition('fan', (d) => {
+          d.addFace(polygon, { autoTriangulate: true });
+        });
+        builder.addInstance(def);
+      } else {
+        builder.addFace(polygon, { autoTriangulate: true });
+      }
+      builder.addFace([[10, 0, 0], [11, 0, 0], [10, 1, 0]]);
+      const raw = builder.toBytes();
+      const model = parseSkp(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer);
+      let totalFaces = model.root.faces.length;
+      for (const d of model.definitions.values()) totalFaces += d.faces.length;
+      expect(totalFaces).toBe(3);
+    }
+
+    const b64 = create();
+    (b64 as any).materialWriter.nextPid = 0x200000007;
+    b64.addFace([[0, 0, 0], [1, 0, 0], [0, 1, 0]]);
+    const raw64 = b64.toBytes();
+    const dv64 = new DataView(raw64.buffer, raw64.byteOffset, raw64.byteLength);
+    expect(dv64.getBigUint64(1987, true)).toBe(BigInt((b64 as any).geometryWriter.nextPid));
+    expect(dv64.getBigUint64(1987, true)).toBeGreaterThan(0x200000000n);
+  });
+});
+
+describe('Face UV + attributes and curves over existing edges', () => {
+  it('writes CAttributeNamed dictionaries before CFaceTextureCoords on faces with both', () => {
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 1, 2, 3]);
+    const builder = create();
+    const tex = builder.addTextureMaterial('Brick', png, 'tex.png');
+    builder.addFace(SQUARE, {
+      material: tex,
+      frontUv: [
+        [[0, 0, 0], [0, 0]],
+        [[50, 0, 0], [1, 0]],
+        [[0, 50, 0], [0, 1]],
+      ],
+      attributeDicts: [
+        ['attributes', { d: 1 }],
+        ['second', { k: 'v' }],
+      ],
+    });
+    const bytes = builder.toBytes();
+    const walked = walk(bytes);
+    const faceRec = walked.root.find(([, name]) => name === 'CFace')![2];
+    const children = faceRec.attrs.children as [string, { name?: string }][];
+    expect(children.map(([cls]) => cls)).toEqual(['CAttributeNamed', 'CAttributeNamed', 'CFaceTextureCoords']);
+    expect(children.slice(0, 2).map(([, v]) => v.name)).toEqual(['attributes', 'second']);
+    const model = parseSkp(toBuffer(bytes));
+    expect(model.root.faces[0].uvTransform).not.toBeNull();
+  });
+
+  it('leaves existing and self-retracing edges out of new polyline, arc, and circle curves', () => {
+    const sq: Point3[] = [[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0]];
+
+    const b1 = create();
+    b1.addFace(sq);
+    b1.addPolyline(sq, { closed: true });
+    const w1 = walk(b1.toBytes());
+    const edges1 = w1.root.filter(([, n]) => n === 'CEdge').map(([, , v]) => v);
+    expect(edges1).toHaveLength(4);
+    expect(edges1.every((e) => e.curve === null)).toBe(true);
+
+    const b2 = create();
+    b2.addFace(sq);
+    b2.addPolyline([[20, -10, 0], [20, 0, 0], [10, 0, 0], [10, 10, 0], [20, 10, 0], [20, 20, 0]]);
+    b2.addPolyline([[0, 30, 0], [10, 30, 0], [0, 30, 0], [10, 30, 0]]);
+    const w2 = walk(b2.toBytes());
+    const edges2 = w2.root.filter(([, n]) => n === 'CEdge').map(([, , v]) => v);
+    expect(edges2).toHaveLength(9);
+    const curveIds = edges2.map((e) => e.curve).filter((c): c is number => c !== null);
+    expect(curveIds).toHaveLength(4);
+    expect(new Set(curveIds).size).toBe(2);
+
+    const b3 = create();
+    b3.addCircle([0, 0, 0], [0, 0, 1], 10, { numSegments: 8 });
+    b3.addCircle([0, 0, 0], [0, 0, 1], 10, { numSegments: 8 });
+    const w3 = walk(b3.toBytes());
+    const edges3 = w3.root.filter(([, n]) => n === 'CEdge').map(([, , v]) => v);
+    expect(edges3).toHaveLength(8);
+    expect(new Set(edges3.map((e) => e.curve)).size).toBe(1);
+  });
+
+  it('scales frontUv/backUv pins by applied texture size across faces, circles, edit, and codegen', () => {
+    expect(faceUvBasis([9.9e-4, 0, 1])).toEqual({ xr: [1, 0, 0], yr: [0, 1, 0] });
+    expect(faceUvBasis([0, 0, -1])).toEqual({ xr: [-1, 0, 0], yr: [0, 1, 0] });
+    expect(faceUvBasis([3e-4, 0, -1])).toEqual({ xr: [-1, 0, 0], yr: [0, 1, 0] });
+    expect(faceUvBasis([2e-3, 0, 0.999998]).xr[1]).toBeCloseTo(1, 5);
+
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 1, 2, 3]);
+    const quad: Point3[] = [[50, 0, 0], [50, 40, 0], [0, 40, 0], [0, 0, 0]];
+    const fPins: [Point3, [number, number]][] = [
+      [[0, 0, 0], [0.0, 0.0]],
+      [[50, 0, 0], [2.5, 0.0]],
+      [[0, 40, 0], [0.0, 1.0]],
+    ];
+    const bPins: [Point3, [number, number]][] = [
+      [[0, 0, 0], [0.25, 0.5]],
+      [[50, 0, 0], [2.75, 0.5]],
+      [[0, 40, 0], [0.25, 2.5]],
+    ];
+    const cfPins: [Point3, [number, number]][] = [
+      [[100, 20, 0], [0.0, 0.0]],
+      [[140, 20, 0], [2.0, 0.0]],
+      [[120, 40, 0], [0.0, 1.0]],
+    ];
+    const cbPins: [Point3, [number, number]][] = [
+      [[100, 20, 0], [0.5, 0.25]],
+      [[140, 20, 0], [2.5, 0.25]],
+      [[120, 40, 0], [0.5, 1.25]],
+    ];
+
+    const b = create();
+    const frontTex = b.addTextureMaterial('FrontTex', png, 'tex.png', 20, 10);
+    const backTex = b.addTextureMaterial('BackTex', png, 'tex.png', 8, 4);
+    const panel = b.addComponentDefinition('Panel', (def) => {
+      def.addFace(quad, { material: frontTex, backMaterial: backTex, frontUv: fPins, backUv: bPins });
+      def.addCircle([120, 20, 0], [0, 0, 1], 20, {
+        numSegments: 8, material: frontTex, backMaterial: backTex, frontUv: cfPins, backUv: cbPins,
+      });
+    });
+    b.addInstance(panel, { translation: [0, 100, 0] });
+    b.addFace(quad, { material: frontTex, backMaterial: backTex, frontUv: fPins, backUv: bPins });
+    b.addCircle([120, 20, 0], [0, 0, 1], 20, {
+      numSegments: 8, material: frontTex, backMaterial: backTex, frontUv: cfPins, backUv: cbPins,
+    });
+
+    const checkModel = (bytes: Uint8Array) => {
+      const m = parseSkp(toBuffer(bytes));
+      const fm = m.materials.find((x) => x.name === 'FrontTex')!;
+      const bm = m.materials.find((x) => x.name === 'BackTex')!;
+      expect([fm.texture!.width, fm.texture!.height]).toEqual([10, 20]);
+      expect([bm.texture!.width, bm.texture!.height]).toEqual([4, 8]);
+
+      const defFaces = [...m.definitions.values()][0].faces;
+      for (const faces of [defFaces, m.root.faces]) {
+        expect(faces).toHaveLength(2);
+        const { xr, yr } = faceUvBasis([0, 0, 1]);
+        for (const [pt, [eu, ev]] of fPins) {
+          const [u, v] = computeFaceUv(pt, xr, yr, faces[0].uvTransform, 10, 20);
+          expect(u).toBeCloseTo(eu, 4);
+          expect(v).toBeCloseTo(ev, 4);
+        }
+        for (const [pt, [eu, ev]] of bPins) {
+          const [u, v] = computeFaceUv(pt, xr, yr, faces[0].uvTransformBack, 4, 8);
+          expect(u).toBeCloseTo(eu, 4);
+          expect(v).toBeCloseTo(ev, 4);
+        }
+        for (const [pt, [eu, ev]] of cfPins) {
+          const [u, v] = computeFaceUv(pt, xr, yr, faces[1].uvTransform, 10, 20);
+          expect(u).toBeCloseTo(eu, 4);
+          expect(v).toBeCloseTo(ev, 4);
+        }
+        for (const [pt, [eu, ev]] of cbPins) {
+          const [u, v] = computeFaceUv(pt, xr, yr, faces[1].uvTransformBack, 4, 8);
+          expect(u).toBeCloseTo(eu, 4);
+          expect(v).toBeCloseTo(ev, 4);
+        }
+      }
+    };
+
+    const origBytes = b.toBytes();
+    checkModel(origBytes);
+
+    const { builder: edited } = openExisting(origBytes);
+    checkModel(edited.toBytes());
+
+    const code = toTypeScriptCode(parseSkp(toBuffer(origBytes)));
+    const body = code.replace(/^import .*;\n/m, '').replace(/export function build/, 'function build');
+    const regenBytes: Uint8Array = new Function('create', 'atob', `${body}\nreturn build();`)(create, atob);
+    checkModel(regenBytes);
+  });
+
+  it('stores SketchUp floor average colour for PNG textures and leaves JPEG/TIFF white', () => {
+    const fromHex = (hex: string) => Uint8Array.from(Buffer.from(hex, 'hex'));
+    const pngFrac = fromHex(
+      '89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a73' +
+        '0000001649444154789c63b863a3a1517187c1664bf0e7531a00273705e5b95b39c2' +
+        '0000000049454e44ae426082'
+    );
+    const pngRgba = fromHex(
+      '89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d24' +
+        '0000001849444154789c633c91a2f19f8181818191e1d70910cd00002f850418ec31f950' +
+        '0000000049454e44ae426082'
+    );
+    const jpgTile = fromHex(
+      'ffd8ffe000104a46494600010100000100010000ffdb004300020101010101020101010202020202040302020202' +
+        '0504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb00' +
+        '4301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a' +
+        '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080008001003011100021101031101ffc4001f00000105' +
+        '01010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d' +
+        '01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a2526' +
+        '2728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485' +
+        '868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6' +
+        'd7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f010003010101010101010101000000000000' +
+        '0102030405060708090a0bffc400b511000201020404030407050404000102770001020311040521310612415107' +
+        '61711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a4344' +
+        '45464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798' +
+        '999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9' +
+        'eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f27afe6b3fd483b0aff590ff009d73ffd9'
+    );
+    const tifSolid = fromHex(
+      '49492a00080000000a00000104000100000002000000010104000100000002000000020103000300000086000000' +
+        '03010300010000000100000006010300010000000200000011010400010000008c00000015010300010000000300' +
+        '000016010400010000000200000017010400010000000c0000001c01030001000000010000000000000008000800' +
+        '08003c8cd23c8cd23c8cd23c8cd2'
+    );
+
+    const b = create();
+    const mFrac = b.addTextureMaterial('PngFrac', pngFrac, 'frac.png');
+    const mRgba = b.addTextureMaterial('PngRgba', pngRgba, 'rgba.png');
+    const mJpg = b.addTextureMaterial('JpgTile', jpgTile, 'tile.jpg');
+    const mTif = b.addTextureMaterial('TifSolid', tifSolid, 'solid.tif');
+    [mFrac, mRgba, mJpg, mTif].forEach((m, idx) => {
+      const x0 = idx * 20;
+      b.addFace([[x0, 0, 0], [x0 + 10, 0, 0], [x0 + 10, 10, 0]], { material: m });
+    });
+
+    const raw = b.toBytes();
+    const parsed = parseSkp(toBuffer(raw));
+    const byName = Object.fromEntries(parsed.materials.map((m) => [m.name, m.color]));
+    expect(byName).toEqual({
+      PngFrac: { r: 140, g: 140, b: 95, a: 255 },
+      PngRgba: { r: 100, g: 175, b: 120, a: 255 },
+      JpgTile: { r: 255, g: 255, b: 255, a: 255 },
+      TifSolid: { r: 255, g: 255, b: 255, a: 255 },
+    });
+    expect(Buffer.from(raw).includes(Buffer.from([100, 175, 120, 127, 0, 100, 175, 120, 255]))).toBe(true);
+  });
+
+  it('round-trips textured materials from in-memory bytes and rejects empty or unknown bytes', () => {
+    const fromHex = (hex: string) => Uint8Array.from(Buffer.from(hex, 'hex'));
+    const pngBytes = fromHex(
+      '89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a73' +
+        '0000001649444154789c63b863a3a1517187c1664bf0e7531a00273705e5b95b39c2' +
+        '0000000049454e44ae426082'
+    );
+    const jpgBytes = fromHex(
+      'ffd8ffe000104a46494600010100000100010000ffdb004300020101010101020101010202020202040302020202' +
+        '0504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb00' +
+        '4301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a' +
+        '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080008001003011100021101031101ffc4001f00000105' +
+        '01010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d' +
+        '01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a2526' +
+        '2728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485' +
+        '868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6' +
+        'd7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f010003010101010101010101000000000000' +
+        '0102030405060708090a0bffc400b511000201020404030407050404000102770001020311040521310612415107' +
+        '61711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a4344' +
+        '45464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798' +
+        '999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9' +
+        'eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f27afe6b3fd483b0aff590ff009d73ffd9'
+    );
+    const tifBytes = fromHex(
+      '49492a00080000000a00000104000100000002000000010104000100000002000000020103000300000086000000' +
+        '03010300010000000100000006010300010000000200000011010400010000008c00000015010300010000000300' +
+        '000016010400010000000200000017010400010000000c0000001c01030001000000010000000000000008000800' +
+        '08003c8cd23c8cd23c8cd23c8cd2'
+    );
+
+    const b = create();
+    expect(() => b.addTextureMaterialBytes('Empty', new Uint8Array(0))).toThrow(SkpWriteError);
+    expect(() => b.addTextureMaterialBytes('Gif', Uint8Array.from([71, 73, 70, 56, 57, 97]))).toThrow(SkpWriteError);
+
+    const brick = b.addTextureMaterialBytes('Brick', pngBytes, { appliedWidth: 24, appliedHeight: 12 });
+    const tile = b.addTextureMaterialBytes('Tile', jpgBytes);
+    const scan = b.addTextureMaterialBytes('Scan', tifBytes);
+    expect(b.addTextureMaterialBytes('Brick', pngBytes)).toBe(brick);
+    [brick, tile, scan].forEach((m, idx) => {
+      const x0 = idx * 20;
+      b.addFace([[x0, 0, 0], [x0 + 10, 0, 0], [x0 + 10, 10, 0]], { material: m });
+    });
+
+    const model = parseSkp(toBuffer(b.toBytes()));
+    const byName = Object.fromEntries(model.materials.map((m) => [m.name, m]));
+    expect(byName.Brick.texture?.filename).toBe('Brick.png');
+    expect(byName.Brick.texture?.width).toBe(24);
+    expect(byName.Brick.texture?.height).toBe(12);
+    expect(Array.from(byName.Brick.texture?.data ?? [])).toEqual(Array.from(pngBytes));
+    expect(byName.Tile.texture?.filename).toBe('Tile.jpg');
+    expect(Array.from(byName.Tile.texture?.data ?? [])).toEqual(Array.from(jpgBytes));
+    expect(byName.Scan.texture?.filename).toBe('Scan.tif');
+    expect(Array.from(byName.Scan.texture?.data ?? [])).toEqual(Array.from(tifBytes));
+  });
+
+  it('round-trips dimension text overrides, polyline tags, and section plane options', () => {
+    const b = create();
+    const walls = b.addLayer('Walls');
+    const cuts = b.addLayer('Cuts');
+    const room = b.addComponentDefinition('Room', (def) => {
+      def.addFace(SQUARE);
+      def.addDimension([0, 0, 0], [10, 0, 0], [0, -5, 0], { text: 'Stud A' });
+      def.addPolyline([[0, 0, 0], [5, 0, 0], [5, 5, 0]], { layer: walls });
+      def.addSectionPlane([0, 0, 3], [0, 0, -1], { layer: cuts, hidden: true, locked: true });
+    });
+    b.addInstance(room);
+    b.addFace([[0, 40, 0], [10, 40, 0], [10, 50, 0], [0, 50, 0]]);
+    b.addDimension([0, 0, 0], [10, 0, 0], [0, -5, 0], { text: 'Wall A' });
+    b.addDimension([0, 0, 0], [0, 10, 0], [-5, 0, 0], {});
+    b.addPolyline([[0, 0, 0], [10, 0, 0], [10, 10, 0]], { layer: walls });
+    b.addPolyline([[0, 20, 0], [10, 20, 0]]);
+    b.addSectionPlane([0, 0, 5], [0, 0, 1], { layer: cuts, hidden: true, locked: true });
+    b.addSectionPlane([0, 5, 0], [0, 1, 0]);
+
+    expect(() => b.addPolyline([[0, 0, 0], [10, 0, 0]], { layer: 42 })).toThrow(SkpWriteError);
+    expect(() => b.addSectionPlane([0, 0, 0], [0, 0, 1], { layer: 42 })).toThrow(SkpWriteError);
+
+    const model = parseSkp(toBuffer(b.toBytes()));
+    expect(model.root.dimensions.map((d) => d.text)).toEqual(['Wall A', '']);
+    const onWalls = model.root.edges.filter((e) => e.layer === 'Walls').length;
+    expect(onWalls).toBe(2);
+    expect(model.root.sectionPlanes).toHaveLength(2);
+    expect(model.root.sectionPlanes[0].layer).toBe('Cuts');
+    expect(model.root.sectionPlanes[0].hidden).toBe(true);
+    expect(model.root.sectionPlanes[1].hidden).toBe(false);
+    expect(model.root.sectionPlanes[1].layer).toBe('');
+
+    const roomDef = [...model.definitions.values()].find((d) => d.name === 'Room');
+    expect(roomDef).toBeDefined();
+    expect(roomDef!.dimensions.map((d) => d.text)).toEqual(['Stud A']);
+    expect(roomDef!.edges.filter((e) => e.layer === 'Walls')).toHaveLength(2);
+    expect(roomDef!.sectionPlanes).toHaveLength(1);
+    expect(roomDef!.sectionPlanes[0].layer).toBe('Cuts');
+    expect(roomDef!.sectionPlanes[0].hidden).toBe(true);
+  });
+
+  it('shares a single CSkFont record across component and root annotations', () => {
+    const b = create();
+    const room = b.addComponentDefinition('Room', (def) => {
+      def.addFace(SQUARE);
+      def.addDimension([0, 0, 0], [100, 0, 0], [0, -8, 0], { text: 'Stud A' });
+      def.addText('In definition', [0, 0, 0]);
+    });
+    b.addInstance(room);
+    b.addFace(SQUARE);
+    b.addDimension([0, 0, 0], [100, 0, 0], [0, -12, 0], { text: 'Wall A' });
+    b.addText('At root', [50, 50, 0]);
+
+    const raw = b.toBytes();
+    const verdanaUtf16 = Buffer.from('Verdana', 'utf16le');
+    let verdanaCount = 0;
+    for (let pos = 0; ; ) {
+      const idx = Buffer.from(raw).indexOf(verdanaUtf16, pos);
+      if (idx === -1) break;
+      verdanaCount += 1;
+      pos = idx + verdanaUtf16.length;
+    }
+    expect(verdanaCount).toBe(3);
+
+    const model = parseSkp(toBuffer(raw));
+    const roomDef = [...model.definitions.values()].find((d) => d.name === 'Room')!;
+    expect(roomDef.dimensions.map((d) => d.text)).toEqual(['Stud A']);
+    expect(roomDef.texts.map((t) => t.text)).toEqual(['In definition']);
+    expect(model.root.dimensions.map((d) => d.text)).toEqual(['Wall A']);
+    expect(model.root.texts.map((t) => t.text)).toEqual(['At root']);
   });
 });

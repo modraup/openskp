@@ -3,19 +3,20 @@
  * independent `SkpBuilder`.
  *
  * Ported from Python's `openskp.edit` (`packages/python/src/openskp/edit.py`).
- * `create.ts` only ever builds a brand-new file by splicing new geometry
- * into its own bundled blank scaffold (see that module's docstring) -
- * there is no way to append to or patch an arbitrary existing file's bytes
- * in place, because real SketchUp itself doesn't do that either: it fully
- * re-serializes the whole document on every save, so there is no stable
- * "original bytes + appended bytes" structure to target for a file this
+ * `create.ts` only ever builds a brand-new file starting from the empty
+ * classic v17 document built in code by `blank-document.ts` (see `create.ts`'s
+ * docstring) - there is no way to append to or patch an arbitrary existing
+ * file's bytes in place, because real SketchUp itself doesn't do that either:
+ * it fully re-serializes the whole document on every save, so there is no
+ * stable "original bytes + appended bytes" structure to target for a file this
  * project didn't create.
  *
  * This module takes the other viable approach instead: fully parse the
  * existing file with this package's own reader (`legacy.ts`/`index.ts`,
  * already comprehensive), then *replay* everything it understood back
  * through the writer's own public API (materials, layers, every component
- * definition, every face/instance) to produce a brand-new file - not a
+ * definition, every face/instance, construction points and lines) to produce
+ * a brand-new file - not a
  * byte-patched copy of the original, but a freshly-built one with
  * equivalent content, to which the caller can add more geometry before
  * saving.
@@ -41,7 +42,7 @@
  * see each module's own docstring for why, exactly mirroring Python's
  * own module docstring's disclosure):
  *
- * - Only a **legacy-format** (SketchUp 2013-2020) source file is
+ * - Only a **legacy-format** (SketchUp 3 to 2020) source file is
  *   accepted - `create.ts` never writes any other format, so a modern
  *   VFF (2021+) source can't be faithfully round-tripped through it.
  * - Per-edge hidden/soft/smooth flags are applied per-FACE, not per-edge
@@ -63,43 +64,44 @@
  *   *material* is replayed - this package's reader doesn't expose a
  *   per-face layer assignment at all (only instances carry an explicit
  *   layer).
- * - Every placed thing (originally a group or a component instance
- *   alike) is replayed as a plain component instance - structurally
- *   simpler, and visually identical, but no longer shows as a "Group" in
- *   SketchUp's Outliner afterward.
- * - Section planes, text entities, and dimensions aren't carried over at
- *   all - the writer has no support for any of these entity types.
+ * - Section planes, text entities, and dimensions aren't carried over on
+ *   replay (only faces, instances, groups, and replayable construction guides are).
  * - A circle/arc/polyline's original CArcCurve/CCurve grouping is lost -
  *   this package's reader doesn't preserve that grouping in its public
  *   Face/Edge model, so a round-tripped circle becomes an ordinary
  *   straight-edged face.
- * - Definition-level and face-level custom attributes aren't
- *   reproduced - the reader's public model doesn't expose either (only
- *   an instance's own `properties` are).
+ * - Standalone per-edge custom attribute dictionaries aren't replayed -
+ *   `create.ts` builds edges implicitly via polygon `addFace` calls rather
+ *   than standalone `addEdge` records. Custom attribute dictionaries on the
+ *   model, component definitions, instances, groups, faces, materials, and
+ *   layers are preserved with their typed values.
  */
+import { BinaryInput, toUint8ArrayView } from './binary-input';
+import { TypedAttributeValue, buildBlankV17, encodeClassicAttrDicts, extractClassicDefaults } from './blank-document';
 import { isLegacy } from './legacy';
-import { reconstructLoopVertices } from './geometry';
+import { reconstructLoopVertices, VffAttrValue } from './geometry';
 import { faceUvBasis, computeFaceUv, SkpModel, Definition, Face, Instance } from './model';
 import { parseSkp } from './index';
 import {
-  create,
   SkpBuilder,
   ComponentDefinitionBuilder,
   SkpWriteError,
   Point3,
   Matrix3x3,
   UvPair,
+  AttributeDict,
   AddFaceOptions,
   AddInstanceOptions,
+  AddGroupInstanceOptions,
 } from './create';
+import { nodeFs } from './node-builtins';
 
 // This package has no hard dependency on @types/node (it targets the
 // browser too), so - like index.ts's own SkpFile.open - Node-only globals
 // are declared `any` here rather than pulled in via @types/node.
 declare const process: any;
-declare const require: any;
 
-/** The shared addFace/addInstance surface `SkpBuilder` and
+/** The shared addFace/addInstance/addGroupInstance surface `SkpBuilder` and
  * `ComponentDefinitionBuilder` both expose - replay works generically
  * against either, matching Python's `_replay_body`'s own `target`
  * parameter (a builder for the root, a definition builder for a nested
@@ -107,23 +109,42 @@ declare const require: any;
 interface ReplayTarget {
   addFace(points: readonly Point3[], options?: AddFaceOptions): void;
   addInstance(definition: ComponentDefinitionBuilder, options?: AddInstanceOptions): void;
+  addGroupInstance(definition: ComponentDefinitionBuilder, options?: AddGroupInstanceOptions): void;
+  addConstructionLine(point: Point3, options?: { point2?: Point3; direction?: Point3; layer?: number; hidden?: boolean }): void;
+  addConstructionPoint(position: Point3, options?: { layer?: number; hidden?: boolean }): void;
 }
 
-function readFileToArrayBuffer(path: string): ArrayBuffer {
+function resolveReplayAttributeDicts(
+  typedDicts?: ReadonlyArray<readonly [string, Record<string, TypedAttributeValue>]>,
+  plainDicts?: Record<string, Record<string, VffAttrValue>>
+): Array<[string, AttributeDict]> {
+  if (typedDicts && typedDicts.length > 0) {
+    return typedDicts.map(([dname, entries]) => [dname, { ...entries }]);
+  }
+  if (plainDicts && Object.keys(plainDicts).length > 0) {
+    return encodeClassicAttrDicts(Object.entries(plainDicts)).map(([dname, entries]) => {
+      const rec: AttributeDict = {};
+      for (const [k, v] of entries) rec[k] = v;
+      return [dname, rec];
+    });
+  }
+  return [];
+}
+
+function readFileToBytes(path: string): Uint8Array {
   if (typeof process === 'undefined' || !process.versions || !process.versions.node) {
     throw new SkpWriteError(
-      'a file-path source for openExisting is only supported in Node.js environments - pass an ArrayBuffer instead'
+      'a file-path source for openExisting is only supported in Node.js environments - pass a Uint8Array or ArrayBuffer instead'
     );
   }
-  const fs = require('fs');
-  const buffer = fs.readFileSync(path);
-  return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
+  const fs = nodeFs();
+  return fs.readFileSync(path);
 }
 
 /**
  * Parse `source` (a legacy-format `.skp` file - either a filesystem path,
- * Node.js only, or an already-loaded `ArrayBuffer`, which works in the
- * browser too) and rebuild it as a new `SkpBuilder`, replaying materials,
+ * Node.js only, or an already-loaded `Uint8Array` or `ArrayBuffer`, which
+ * works in the browser too) and rebuild it as a new `SkpBuilder`, replaying materials,
  * layers, every component definition, and all root-level geometry/
  * instances.
  *
@@ -155,26 +176,36 @@ function readFileToArrayBuffer(path: string): ArrayBuffer {
  * @throws SkpWriteError if `source` isn't a legacy-format file.
  */
 export function openExisting(
-  source: string | ArrayBuffer
+  source: string | BinaryInput
 ): { builder: SkpBuilder; warnings: string[]; definitions: Map<string, ComponentDefinitionBuilder> } {
-  const buffer = typeof source === 'string' ? readFileToArrayBuffer(source) : source;
-  const head = new Uint8Array(buffer, 0, Math.min(0x200, buffer.byteLength));
+  const bytes = typeof source === 'string' ? readFileToBytes(source) : toUint8ArrayView(source);
+  const head = bytes.subarray(0, Math.min(0x200, bytes.length));
   if (!isLegacy(head)) {
     throw new SkpWriteError(
       `${typeof source === 'string' ? JSON.stringify(source) : 'the given buffer'} is not a legacy-format ` +
-        '(SketchUp 2013-2020) .skp file - create.ts only ever writes that format, so only a legacy-format ' +
+        '(SketchUp 3 to 2020) .skp file - create.ts only ever writes that format, so only a legacy-format ' +
         "source file can be rebuilt through it (see edit.ts's own module docstring for why an arbitrary " +
         'existing file cannot simply be patched)'
     );
   }
-  const model = parseSkp(buffer);
+  const model = parseSkp(bytes);
   const warnings: string[] = [];
-  const builder = create();
+  const defaults = extractClassicDefaults(bytes, model);
+  const builder = new SkpBuilder(buildBlankV17(defaults), defaults.hasModelGuid);
 
   const materialSlots = replayMaterials(builder, model, warnings);
-  const layerSlots = new Map<string, number>();
+  const layer0Slot = builder._registerBuiltInLayer0();
+  const layerSlots = new Map<string, number>([['Layer0', layer0Slot]]);
   for (const layer of model.layers) {
-    layerSlots.set(layer.name, builder.addLayer(layer.name, { color: [layer.color.r, layer.color.g, layer.color.b], hidden: layer.hidden }));
+    if (layer.name === 'Layer0') continue;
+    layerSlots.set(
+      layer.name,
+      builder.addLayer(layer.name, {
+        color: [layer.color.r, layer.color.g, layer.color.b],
+        hidden: layer.hidden,
+        attributeDicts: resolveReplayAttributeDicts(layer.typedAttributeDictionaries, layer.attributeDictionaries),
+      })
+    );
   }
 
   const defBuilders = new Map<number, ComponentDefinitionBuilder>();
@@ -191,9 +222,18 @@ export function openExisting(
     // Components, which SketchUp auto-names), so an empty name is common
     // in real files - same reasoning as replayInstance's own name
     // handling below.
-    const db = builder.addComponentDefinition(defn.name, (d) => {
-      replayBody(d, defn, model, materialSlots, layerSlots, warnings, context, defBuilders);
-    });
+    const db = builder.addComponentDefinition(
+      defn.name,
+      (d) => {
+        replayBody(d, defn, model, materialSlots, layerSlots, warnings, context, defBuilders);
+      },
+      {
+        attributeDicts: resolveReplayAttributeDicts(defn.typedAttributeDictionaries, defn.attributeDictionaries),
+        isGroup: defn.isGroup,
+        alwaysFacesCamera: defn.alwaysFacesCamera,
+        shadowsFaceSun: defn.shadowsFaceSun,
+      }
+    );
     defBuilders.set(defId, db);
   }
 
@@ -210,17 +250,18 @@ export function openExisting(
 function replayMaterials(builder: SkpBuilder, model: SkpModel, warnings: string[]): Map<object, number> {
   const slots = new Map<object, number>();
   for (const mat of model.materials) {
+    const attributeDicts = resolveReplayAttributeDicts(mat.typedAttributeDictionaries, mat.attributeDictionaries);
     let slot: number;
     if (mat.texture !== null && mat.texture.data !== null) {
-      // appliedHeight: 1.0 - every textured face is now replayed with an
-      // explicit frontUv/backUv (see replayUv), whose pins already bake
-      // in the SOURCE's real tile size via computeFaceUv - the
-      // material's own stored applied height must be a no-op divisor
-      // (1.0) or the read-side UV formula divides by it a second time.
-      // This happens to match addTextureMaterial's own default too, but
-      // is kept explicit here since it's a hard requirement of this call
-      // site specifically, not just a safe default.
-      slot = builder.addTextureMaterial(mat.name, mat.texture.data, mat.texture.filename || 'texture', 1.0);
+      // The source's real applied size travels with the material, and the
+      // replayed pins - in tiles, from computeFaceUv - are scaled by it
+      // inside addFace, so the read-side division by the applied size lands
+      // back on the same UV.
+      const appH = mat.texture.height || 1.0;
+      const appW = mat.texture.width || 1.0;
+      slot = builder.addTextureMaterial(mat.name, mat.texture.data, mat.texture.filename, appH, appW, undefined, {
+        attributeDicts,
+      });
       if (mat.colorized) {
         warnings.push(`material ${JSON.stringify(mat.name)}: colorized tint not reproduced (base texture only)`);
       }
@@ -228,7 +269,9 @@ function replayMaterials(builder: SkpBuilder, model: SkpModel, warnings: string[
       if (mat.texture !== null) {
         warnings.push(`material ${JSON.stringify(mat.name)}: texture image data missing - replayed as solid color`);
       }
-      slot = builder.addMaterial(mat.name, [mat.color.r, mat.color.g, mat.color.b, mat.color.a]);
+      slot = builder.addMaterial(mat.name, [mat.color.r, mat.color.g, mat.color.b, mat.color.a], {
+        attributeDicts,
+      });
     }
     slots.set(mat, slot);
   }
@@ -284,6 +327,23 @@ function edgeById(defn: Definition): Map<number, Definition['edges'][number]> {
   return m;
 }
 
+function isReplayableConstructionLine(cl: Definition['constructionLines'][number]): boolean {
+  if (cl.start !== null && cl.end !== null) {
+    const dx = cl.end[0] - cl.start[0];
+    const dy = cl.end[1] - cl.start[1];
+    const dz = cl.end[2] - cl.start[2];
+    const length = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    return Number.isFinite(length) && length > 0;
+  }
+  if (cl.start === null && cl.end === null) {
+    if (!cl.point.every(Number.isFinite)) return false;
+    const [dx, dy, dz] = cl.direction;
+    const dlen = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    return Number.isFinite(dlen) && dlen > 0;
+  }
+  return false;
+}
+
 function definitionHasContent(defn: Definition, defBuilders: Map<number, ComponentDefinitionBuilder>): boolean {
   const edges = edgeMap(defn);
   for (const face of defn.faces) {
@@ -293,16 +353,13 @@ function definitionHasContent(defn: Definition, defBuilders: Map<number, Compone
   for (const inst of defn.instances) {
     if (defBuilders.has(inst.refIdx)) return true;
   }
+  if (defn.constructionPoints.length > 0) return true;
+  if (defn.constructionLines.some(isReplayableConstructionLine)) return true;
   return false;
 }
 
-/** Replay one definition's (or the root's) own faces and instances onto
- * `target` - a `SkpBuilder` for the root, or a `ComponentDefinitionBuilder`
- * for a nested definition; both expose the same addFace/addInstance shape
- * this calls generically. `defBuilders` resolves instance references - by
- * the time any definition is opened (topological order, see
- * `definitionOrder`) every OTHER definition its own instances could
- * reference is already in it. */
+/** Replay one definition's (or the root's) own faces, instances, and
+ * construction geometry onto `target`. */
 function replayBody(
   target: ReplayTarget,
   defn: Definition,
@@ -321,6 +378,36 @@ function replayBody(
   }
   for (const inst of defn.instances) {
     replayInstance(target, inst, defBuilders, materialSlots, layerSlots, model, warnings, context);
+  }
+  for (const cp of defn.constructionPoints) {
+    const cpLayer = cp.layer ? layerSlots.get(cp.layer) : undefined;
+    try {
+      target.addConstructionPoint(cp.position, { layer: cpLayer, hidden: cp.hidden });
+    } catch (e) {
+      if (e instanceof SkpWriteError) {
+        warnings.push(`${context}: construction point skipped (${e.message})`);
+      } else {
+        throw e;
+      }
+    }
+  }
+  for (const cl of defn.constructionLines) {
+    const clLayer = cl.layer ? layerSlots.get(cl.layer) : undefined;
+    try {
+      if (cl.start !== null && cl.end !== null) {
+        target.addConstructionLine(cl.start, { point2: cl.end, layer: clLayer, hidden: cl.hidden });
+      } else if (cl.start === null && cl.end === null) {
+        target.addConstructionLine(cl.point, { direction: cl.direction, layer: clLayer, hidden: cl.hidden });
+      } else {
+        warnings.push(`${context}: half-bounded construction line skipped`);
+      }
+    } catch (e) {
+      if (e instanceof SkpWriteError) {
+        warnings.push(`${context}: construction line skipped (${e.message})`);
+      } else {
+        throw e;
+      }
+    }
   }
 }
 
@@ -383,6 +470,7 @@ function replayFace(
       frontUv,
       backUv,
       holes,
+      attributeDicts: resolveReplayAttributeDicts(face.typedAttributeDictionaries, face.attributeDictionaries),
     });
   } catch (exc) {
     if (exc instanceof SkpWriteError) {
@@ -433,12 +521,9 @@ function replayUv(
   side: 'front' | 'back'
 ): UvPair[] | undefined {
   // Explicit frontUv/backUv for EVERY textured face, not just
-  // already-positioned ones - computeFaceUv already computes the correct
-  // final UV for the untouched-projection case too (uvTransform === null)
-  // using the source's real tile size, so this reproduces a
-  // default-projected face's true rendering exactly without needing the
-  // material's own applied width/height to match (which, post-replay, is
-  // intentionally 1.0 - see replayMaterials).
+  // already-positioned ones - computeFaceUv computes final tile UVs for
+  // both positioned and untouched-projection faces, which addFace scales
+  // back by the material's applied width and height.
   if (materialId === null) return undefined;
   const mat = model.materialsById.get(materialId);
   if (!mat || !mat.texture) return undefined; // solid color - no UV to replay
@@ -476,23 +561,32 @@ function replayInstance(
   const translation: Point3 = inst.matrix.length >= 12 ? (inst.matrix.slice(9, 12) as Point3) : [0, 0, 0];
   const material = materialSlot(inst.materialId, model, materialSlots);
   const layer = inst.layer ? layerSlots.get(inst.layer) : undefined;
+  let attributeDicts = resolveReplayAttributeDicts(inst.typedAttributeDictionaries, inst.attributeDictionaries);
+  if (attributeDicts.length === 0 && Object.keys(inst.properties).length > 0) {
+    attributeDicts = [['dynamic_attributes', { ...inst.properties }]];
+  }
+  const isGroup = Boolean(inst.isGroup || model.definitions.get(inst.refIdx)?.isGroup);
+  const placementOpts = {
+    // inst.name unconditionally, not `inst.name || undefined` - an
+    // explicit empty string is a real, valid instance name (SketchUp
+    // shows the definition's own name in the Outliner as a UI-level
+    // fallback only, without storing it) - `|| undefined` would omit
+    // it, letting addInstance's own default silently substitute the
+    // definition's name instead.
+    name: inst.name,
+    translation,
+    matrix3x3,
+    material,
+    layer,
+    hidden: inst.hidden,
+    attributeDicts,
+  };
   try {
-    target.addInstance(defBuilder, {
-      // inst.name unconditionally, not `inst.name || undefined` - an
-      // explicit empty string is a real, valid instance name (SketchUp
-      // shows the definition's own name in the Outliner as a UI-level
-      // fallback only, without storing it) - `|| undefined` would omit
-      // it, letting addInstance's own default silently substitute the
-      // definition's name instead.
-      name: inst.name,
-      translation,
-      matrix3x3,
-      material,
-      layer,
-      hidden: inst.hidden,
-      attributes: Object.keys(inst.properties).length > 0 ? inst.properties : undefined,
-      attributeDictName: 'dynamic_attributes',
-    });
+    if (isGroup) {
+      target.addGroupInstance(defBuilder, placementOpts);
+    } else {
+      target.addInstance(defBuilder, placementOpts);
+    }
   } catch (exc) {
     if (exc instanceof SkpWriteError) {
       warnings.push(`${context}: instance ${JSON.stringify(inst.name)} skipped (${exc.message})`);

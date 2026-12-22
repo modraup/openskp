@@ -19,16 +19,23 @@ class GeometryBuilderFace {
   bool uvProjected = false;
   bool uvProjectedBack = false;
   bool hidden = false;
+  int persistentId = 0;
+  int? layerId;
+  Map<String, Map<String, Object?>>? attributeDicts;
+  List<TypedAttributeDict>? typedAttributeDicts;
 }
 
 class GeometryBuilderInstance {
+  String persistentId = '';
   int offset = 0;
+  int? id;
   String? refGuid;
   int? refIdx;
   String? name;
   List<double> matrix = [];
   int? materialId;
   bool hidden = false;
+  bool isGroup = false;
   List<TlvNode> children = const [];
   /// This instance's own explicit layer override (unresolved numeric
   /// TLV ID), or null when it has none - an instance without one
@@ -41,6 +48,10 @@ class GeometryBuilderInstance {
   /// instances (via extractDynamicProperties on this instance's own
   /// D007/DC05 children).
   Map<String, String>? properties;
+  /// Every attribute dictionary attached to this instance (populated for
+  /// legacy MFC instances via legacy.dart's extractLegacyAttributeDictionaries).
+  Map<String, Map<String, Object?>>? attributeDicts;
+  List<TypedAttributeDict>? typedAttributeDicts;
 }
 
 /// Accumulates the raw geometry extracted for one component definition (or
@@ -69,10 +80,15 @@ class GeometryBuilder {
   final Map<int, (double, double, double)> vertices = {};
   final Map<int, (int?, int?)> edges = {};
   final Map<int, int> edgeFlags = {};
+  final Map<int, int> edgeLayers = {};
 
   /// Edge id -> entity id of the Curve the edge belongs to (SketchUp's
   /// `Edge#curve`). Absent means the edge belongs to no curve.
   final Map<int, int> edgeCurves = {};
+
+  /// Classic-only: edge archive slot -> persistent entity ID (`null` on VFF,
+  /// where `edges` keys are already persistent IDs).
+  Map<int, int>? edgePids;
 
   /// Curve id -> its analytic arc, for the curves that are arcs.
   final Map<int, ArcFrame> arcCurves = {};
@@ -90,11 +106,13 @@ class RawTexture {
   double xScale;
   double yScale;
   Uint8List? data;
+  (int, int, int, int)? avgColor;
   RawTexture(
       {required this.filename,
       required this.xScale,
       required this.yScale,
-      this.data});
+      this.data,
+      this.avgColor});
 }
 
 class RawMaterial {
@@ -104,6 +122,8 @@ class RawMaterial {
   bool colorized;
   int colorizeType;
   RawTexture? texture;
+  Map<String, Map<String, Object?>> attributeDictionaries;
+  List<TypedAttributeDict> typedAttributeDictionaries;
   RawMaterial({
     required this.name,
     this.r = 128,
@@ -114,14 +134,33 @@ class RawMaterial {
     this.colorized = false,
     this.colorizeType = 0,
     this.texture,
-  });
+    Map<String, Map<String, Object?>>? attributeDictionaries,
+    List<TypedAttributeDict>? typedAttributeDictionaries,
+  })  : attributeDictionaries = attributeDictionaries ?? {},
+        typedAttributeDictionaries = typedAttributeDictionaries ?? const [];
 }
 
 class RawStyle {
   String name;
+  String description;
   (int, int, int)? frontColor;
   (int, int, int)? backColor;
-  RawStyle({required this.name, this.frontColor, this.backColor});
+  Map<int, StyleItem> items;
+  String folder;
+  bool active;
+  bool workingCopy;
+  bool modified;
+  RawStyle({
+    required this.name,
+    this.description = '',
+    this.frontColor,
+    this.backColor,
+    Map<int, StyleItem>? items,
+    this.folder = '',
+    this.active = false,
+    this.workingCopy = false,
+    this.modified = false,
+  }) : items = items ?? {};
 }
 
 class RawDefinition {
@@ -131,6 +170,8 @@ class RawDefinition {
   bool shadowsFaceSun;
   bool isImage;
   bool isGroup;
+  Map<String, Map<String, Object?>> attributeDictionaries;
+  List<TypedAttributeDict> typedAttributeDictionaries;
   GeometryBuilder builder;
   RawDefinition({
     this.guid,
@@ -139,11 +180,42 @@ class RawDefinition {
     this.shadowsFaceSun = false,
     this.isImage = false,
     this.isGroup = false,
+    Map<String, Map<String, Object?>>? attributeDictionaries,
+    List<TypedAttributeDict>? typedAttributeDictionaries,
     GeometryBuilder? builder,
-  }) : builder = builder ?? GeometryBuilder();
+  })  : attributeDictionaries = attributeDictionaries ?? {},
+        typedAttributeDictionaries = typedAttributeDictionaries ?? const [],
+        builder = builder ?? GeometryBuilder();
 }
 
 class Geometry {
+  static const List<int> _windowsGuidOrder = [
+    3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15,
+  ];
+
+  static String guidFromWindowsBytes(Uint8List bytes) {
+    if (bytes.length != 16) {
+      throw ArgumentError('GUID must contain exactly 16 bytes');
+    }
+    const hex = '0123456789ABCDEF';
+    final out = StringBuffer();
+    for (final idx in _windowsGuidOrder) {
+      final b = bytes[idx];
+      out.write(hex[b >> 4]);
+      out.write(hex[b & 0x0F]);
+    }
+    return out.toString();
+  }
+
+  static Map<String, Map<String, Object?>> entityAttributeDictionaries(
+      List<TlvNode> nodes) {
+    final entity = nodes.where((n) => n.tag == '8813').firstOrNull;
+    if (entity == null) return {};
+    final d007 = entity.children.where((c) => c.tag == 'D007').firstOrNull;
+    if (d007 == null) return {};
+    return extractAttributeDictionaries(d007);
+  }
+
   static TlvNode? findChildTag(List<TlvNode> nodes, String target) {
     for (final n in nodes) {
       if (n.tag == target) return n;
@@ -271,19 +343,20 @@ class Geometry {
   /// a payload of the wrong size for its tag) is left undecoded (returns
   /// null) rather than guessed at - matching this project's standing rule
   /// to never assume an unverified binary layout. Mirrors Python's
-  /// `_decode_vff_attr_value` exactly (7 of the format's 9 documented
-  /// types - no native bool/time_t tag has ever been observed in real
-  /// data, so 7/9 is the real ceiling, not an arbitrary stopping point).
+  /// `_decode_vff_attr_value` exactly.
   static Object? _decodeVffAttrValue(TlvNode a438Node) {
     if (a438Node.children.isEmpty) return null;
     final child = a438Node.children.first;
     final tag = child.tag;
     final payload = child.payload;
     if (tag == 'AD38') return utf8.decode(payload, allowMalformed: true);
+    if (tag == 'AA38' && payload.length == 1) return payload[0] != 0;
     if (_vffAttrDoubleTags.contains(tag) && payload.length == 8) {
       return Tlv.readF64(payload, 0);
     }
     if (tag == 'A738' && payload.length == 4) return Tlv.readI32(payload, 0);
+    // a time: Unix seconds, unsigned as in classic files
+    if (tag == 'AC38' && payload.length == 4) return Tlv.readU32(payload, 0);
     if ((tag == 'B438' || tag == 'B538') && payload.length == 24) {
       return [Tlv.readF64(payload, 0), Tlv.readF64(payload, 8), Tlv.readF64(payload, 16)];
     }
@@ -298,6 +371,7 @@ class Geometry {
   /// contract - mirrors Python's `_stringify_vff_attr_value` exactly.
   static String stringifyVffAttrValue(Object? value) {
     if (value == null) return '';
+    if (value is bool) return value ? '1' : '0';
     if (value is List) {
       return value.map(stringifyVffAttrValue).join(',');
     }
@@ -440,6 +514,12 @@ class Geometry {
             if (d307 != null && d307.payload.isNotEmpty) {
               builder.edgeFlags[eId] = d307.payload[0];
             }
+            final d207 =
+                d007.children.where((c) => c.tag == 'D207').firstOrNull;
+            if (d207 != null && d207.payload.isNotEmpty) {
+              builder.edgeLayers[eId] =
+                  Tlv.parseVarInt(d207.payload, 0, d207.payload.length);
+            }
           }
 
           // BB0B = the parent Curve's entity id (Edge#curve).
@@ -524,9 +604,11 @@ class Geometry {
           }
 
           int? faceMatId;
+          int? faceLayerId;
           List<double>? uvFront;
           List<double>? uvBack;
           var faceHidden = false;
+          Map<String, Map<String, Object?>>? faceAttrDicts;
           final d007 = el.children.where((c) => c.tag == 'D007').firstOrNull;
           if (d007 != null) {
             final d107 =
@@ -534,12 +616,22 @@ class Geometry {
             if (d107 != null) {
               faceMatId = Tlv.parseVarInt(d107.payload, 0, d107.payload.length);
             }
+            final d207 =
+                d007.children.where((c) => c.tag == 'D207').firstOrNull;
+            if (d207 != null && d207.payload.isNotEmpty) {
+              faceLayerId =
+                  Tlv.parseVarInt(d207.payload, 0, d207.payload.length);
+            }
             final dc05 =
                 d007.children.where((c) => c.tag == 'DC05').firstOrNull;
             if (dc05 != null) {
               final (f, b) = extractUvTransforms(dc05.payload);
               uvFront = f;
               uvBack = b;
+            }
+            final extractedFaceDicts = extractAttributeDictionaries(d007);
+            if (extractedFaceDicts.isNotEmpty) {
+              faceAttrDicts = extractedFaceDicts;
             }
             // D307 = display flags, same record edges already read (base
             // 0x06, +0x01 hidden) - faces carry the identical tag under
@@ -564,7 +656,9 @@ class Geometry {
             ..backMaterialId = backMatId
             ..uvTransform = uvFront
             ..uvTransformBack = uvBack
-            ..hidden = faceHidden;
+            ..hidden = faceHidden
+            ..layerId = faceLayerId
+            ..attributeDicts = faceAttrDicts;
         }
       } else if (tag == '6419') {
         final nodesToSearch = el.children.isNotEmpty ? el.children : [el];
@@ -575,7 +669,7 @@ class Geometry {
 
         final guidNode = findChildTag(nodesToSearch, '6819');
         if (guidNode != null && guidNode.payload.length == 16) {
-          guid = Tlv.toHexUpper(guidNode.payload);
+          guid = guidFromWindowsBytes(guidNode.payload);
         }
         final defIdxNode = findChildTag(nodesToSearch, '6719');
         if (defIdxNode != null) {
@@ -596,9 +690,22 @@ class Geometry {
         int? instMatId;
         var instHidden = false;
         int? instLayerId;
+        var instPid = '';
         Map<String, String>? instProperties;
         final instD007 = el.children.where((c) => c.tag == 'D007').firstOrNull;
         if (instD007 != null) {
+          final dc05 =
+              instD007.children.where((c) => c.tag == 'DC05').firstOrNull;
+          if (dc05 != null && dc05.payload.isNotEmpty) {
+            var idb = dc05.payload;
+            if (idb.length >= 6 && idb[0] == 0xDE && idb[1] == 0x05) {
+              final z = Tlv.readU32(idb, 2);
+              if (z <= idb.length - 6) {
+                idb = Uint8List.sublistView(idb, 6, 6 + z);
+              }
+            }
+            instPid = Tlv.toHexUpper(idb);
+          }
           final d107 =
               instD007.children.where((c) => c.tag == 'D107').firstOrNull;
           if (d107 != null) {
@@ -620,7 +727,9 @@ class Geometry {
         }
 
         builder.instances.add(GeometryBuilderInstance()
+          ..persistentId = instPid
           ..offset = el.offset
+          ..id = extractEntityId(el)
           ..refGuid = guid
           ..refIdx = defIdx
           ..name = name
@@ -654,25 +763,70 @@ class Geometry {
                       point.$3 + direction.$3 * distance,
                     )
                   : null;
+          final flagsNode = findChildTag(el.children, 'D307');
+          final clHidden = flagsNode != null && flagsNode.payload.isNotEmpty && (flagsNode.payload[0] & 0x01) != 0;
+          final layerNode = findChildTag(el.children, 'D207');
+          final clLayer = layerNode != null && layerNode.payload.isNotEmpty
+              ? Tlv.parseVarInt(layerNode.payload, 0, layerNode.payload.length).toString()
+              : '';
           builder.constructionLines.add(ConstructionLine(
             point: point,
             direction: direction,
             start: endpoint(Tlv.readF64(p, 48)),
             end: endpoint(Tlv.readF64(p, 56)),
+            layer: clLayer,
+            hidden: clHidden,
           ));
         }
       } else if (tag == '6C42') {
         // VFF construction point (9213 -> 6C42 -> 6D42).
         final pos = findChildTag(el.children, '6D42');
         if (pos != null && pos.payload.length >= 24) {
+          final flagsNode = findChildTag(el.children, 'D307');
+          final cpHidden = flagsNode != null && flagsNode.payload.isNotEmpty && (flagsNode.payload[0] & 0x01) != 0;
+          final layerNode = findChildTag(el.children, 'D207');
+          final cpLayer = layerNode != null && layerNode.payload.isNotEmpty
+              ? Tlv.parseVarInt(layerNode.payload, 0, layerNode.payload.length).toString()
+              : '';
           builder.constructionPoints.add(ConstructionPoint(
             position: (
               Tlv.readF64(pos.payload, 0),
               Tlv.readF64(pos.payload, 8),
               Tlv.readF64(pos.payload, 16),
             ),
+            layer: cpLayer,
+            hidden: cpHidden,
           ));
         }
+      } else if (tag == '5C44') {
+        // VFF section plane (9313 -> 5C44 -> 5D44 plane, 5E44 name, 5F44 symbol, D007 drawbase).
+        final planeNode = findChildTag(el.children, '5D44');
+        final nameNode = findChildTag(el.children, '5E44');
+        final symbolNode = findChildTag(el.children, '5F44');
+        final flagsNode = findChildTag(el.children, 'D307');
+        final spHidden = flagsNode != null &&
+            flagsNode.payload.isNotEmpty &&
+            (flagsNode.payload[0] & 0x01) != 0;
+        final layerNode = findChildTag(el.children, 'D207');
+        final spLayer = layerNode != null && layerNode.payload.isNotEmpty
+            ? Tlv.parseVarInt(layerNode.payload, 0, layerNode.payload.length)
+                .toString()
+            : '';
+        final plane = planeNode != null && planeNode.payload.length == 32
+            ? <double>[
+                Tlv.readF64(planeNode.payload, 0),
+                Tlv.readF64(planeNode.payload, 8),
+                Tlv.readF64(planeNode.payload, 16),
+                Tlv.readF64(planeNode.payload, 24),
+              ]
+            : const <double>[0.0, 0.0, 1.0, 0.0];
+        builder.sectionPlanes.add(SectionPlane(
+          plane: plane,
+          name: nameNode != null ? Tlv.decodeUtf8(nameNode.payload) : '',
+          label: symbolNode != null ? Tlv.decodeUtf8(symbolNode.payload) : '',
+          hidden: spHidden,
+          layer: spLayer,
+        ));
       } else if (el.children.isNotEmpty) {
         extractGeometryFromNodes(el.children, builder);
       }
@@ -683,7 +837,9 @@ class Geometry {
 
   static void collectLayers(
       List<TlvNode> nodes, Map<int, String> layerIdToName,
-      [Map<String, bool>? layerHidden]) {
+      [Map<String, bool>? layerHidden,
+      Map<String, int>? layerStyles,
+      Map<String, String>? layerFolderToName]) {
     for (final el in nodes) {
       if (el.tag == '993A') {
         for (final child in el.children) {
@@ -694,6 +850,33 @@ class Geometry {
               final lId = _parseIdFromDc05(dc05.payload);
               final lName = Tlv.decodeUtf8(nameNode.payload);
               layerIdToName[lId] = lName;
+
+              if (layerFolderToName != null) {
+                final matWrap = findChildTag(child.children, '8F3C');
+                if (matWrap != null && matWrap.payload.length >= 6) {
+                  final pl = matWrap.payload;
+                  var pos = 0;
+                  while (pos <= pl.length - 6) {
+                    final subSize = Tlv.readU32(pl, pos + 2);
+                    if (pos + 6 + subSize > pl.length) break;
+                    if (pl[pos] == 0xC8 && pl[pos + 1] == 0x32) {
+                      var ip = pos + 6;
+                      final iend = pos + 6 + subSize;
+                      while (ip <= iend - 6) {
+                        final iSize = Tlv.readU32(pl, ip + 2);
+                        if (ip + 6 + iSize > iend) break;
+                        if (pl[ip] == 0xCC && pl[ip + 1] == 0x32) {
+                          final folder = Tlv.decodeUtf8(
+                              Uint8List.sublistView(pl, ip + 6, ip + 6 + iSize));
+                          layerFolderToName[folder] = lName;
+                        }
+                        ip += 6 + iSize;
+                      }
+                    }
+                    pos += 6 + subSize;
+                  }
+                }
+              }
 
               // 8E3C: a single byte, 1 = hidden / 0 = visible - confirmed
               // byte-for-byte against a real production file's own Tags
@@ -709,11 +892,54 @@ class Geometry {
                   layerHidden[lName] = hiddenNode.payload[0] == 1;
                 }
               }
+              if (layerStyles != null) {
+                final styleNode = findChildTag(child.children, '913C');
+                if (styleNode != null && styleNode.payload.isNotEmpty) {
+                  final sid = _parseIdFromDc05(styleNode.payload);
+                  if (sid != 0) {
+                    layerStyles[lName] = sid;
+                  }
+                }
+              }
             }
           }
         }
       }
-      collectLayers(el.children, layerIdToName, layerHidden);
+      collectLayers(el.children, layerIdToName, layerHidden, layerStyles,
+          layerFolderToName);
+    }
+  }
+
+  static void _collectLineStylesBuf(
+      Uint8List payload, Map<int, String> lineStyles) {
+    for (final (rtag, rbody) in Tlv.parseFlat(payload)) {
+      if (rtag == '7640') {
+        var id = 0;
+        var name = '';
+        for (final (ctag, cbody) in Tlv.parseFlat(rbody)) {
+          if (ctag == 'DC05' && cbody.isNotEmpty) {
+            id = _parseIdFromDc05(cbody);
+          } else if (ctag == '7740') {
+            name = Tlv.decodeUtf8(cbody);
+          }
+        }
+        if (id != 0 && name.isNotEmpty) {
+          lineStyles[id] = name;
+        }
+      } else if (rbody.isNotEmpty) {
+        _collectLineStylesBuf(rbody, lineStyles);
+      }
+    }
+  }
+
+  static void collectLineStyles(
+      List<TlvNode> nodes, Map<int, String> lineStyles) {
+    for (final el in nodes) {
+      if (el.tag == '0802' && el.payload.isNotEmpty) {
+        _collectLineStylesBuf(el.payload, lineStyles);
+      } else if (el.children.isNotEmpty) {
+        collectLineStyles(el.children, lineStyles);
+      }
     }
   }
 
@@ -745,7 +971,7 @@ class Geometry {
         bool isGroup = false;
         for (final child in el.children) {
           if (child.tag == '7D15' && child.payload.length == 16) {
-            guid = Tlv.toHexUpper(child.payload);
+            guid = guidFromWindowsBytes(child.payload);
           } else if (child.tag == '7E15') {
             name = Tlv.decodeUtf8(child.payload);
           } else if (child.tag == '581B') {
@@ -784,6 +1010,7 @@ class Geometry {
             shadowsFaceSun: shadowsFaceSun,
             isImage: isImage,
             isGroup: isGroup,
+            attributeDictionaries: entityAttributeDictionaries(el.children),
             builder: builder,
           );
         }
@@ -796,18 +1023,65 @@ class Geometry {
 
   static const _matNs =
       'http://sketchup.google.com/schemas/sketchup/1.0/material';
-  static const _styleNs =
-      'http://sketchup.google.com/schemas/sketchup/1.0/style';
-  static const _typesNs = 'http://sketchup.google.com/schemas/1.0/types';
+
+  static final RegExp _styleOpenTagRegex =
+      RegExp(r'<(?:[A-Za-z_][\w.-]*:)?style\b([^>]*)>', caseSensitive: false);
+  static final RegExp _styleItemRegex = RegExp(
+      r'<(?:[A-Za-z_][\w.-]*:)?item\b([^>]*)>([\s\S]*?)</(?:[A-Za-z_][\w.-]*:)?item>',
+      caseSensitive: false);
+  static final RegExp _styleVariantRegex = RegExp(
+      r'<(?:[A-Za-z_][\w.-]*:)?variant\b([^>]*)>([\s\S]*?)</(?:[A-Za-z_][\w.-]*:)?variant>',
+      caseSensitive: false);
+
+  static final RegExp _materialOpenTagRegex =
+      RegExp(r'<(?:[A-Za-z_][\w.-]*:)?material\b([^>]*)>', caseSensitive: false);
+  static final RegExp _materialNameAttrRegex =
+      RegExp(r'''(?:^|\s)name\s*=\s*(?:"([^"]*)"|'([^']*)')''', caseSensitive: false);
+  static final RegExp _xmlEntityRegex =
+      RegExp(r'&(lt|gt|amp|apos|quot|#\d+|#x[0-9a-fA-F]+);');
+
+  static String? _extractRawMaterialXmlName(String xmlText) {
+    final tm = _materialOpenTagRegex.firstMatch(xmlText);
+    if (tm == null) return null;
+    final am = _materialNameAttrRegex.firstMatch(tm.group(1)!);
+    if (am == null) return null;
+    final raw = am.group(1) ?? am.group(2) ?? '';
+    final eolNormalized = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+    return eolNormalized.replaceAllMapped(_xmlEntityRegex, (m) {
+      final ent = m.group(1)!;
+      switch (ent) {
+        case 'lt':
+          return '<';
+        case 'gt':
+          return '>';
+        case 'amp':
+          return '&';
+        case 'apos':
+          return "'";
+        case 'quot':
+          return '"';
+        default:
+          if (ent.startsWith('#')) {
+            final hex = ent.length > 2 && (ent[1] == 'x' || ent[1] == 'X');
+            final cp = int.tryParse(ent.substring(hex ? 2 : 1), radix: hex ? 16 : 10);
+            if (cp != null && cp >= 0 && cp <= 0x10FFFF) {
+              return String.fromCharCode(cp);
+            }
+          }
+          return m.group(0)!;
+      }
+    });
+  }
 
   /// Parse one materials/<folder>/material.xml entry. [xmlName] is the
   /// archive path (e.g. "materials/Wood/material.xml"), used to resolve
   /// sibling texture image files.
   static RawMaterial? parseMaterialXml(
       Archive zip, String xmlName, Uint8List xmlData, [ParseOptions? options]) {
+    final xmlText = utf8.decode(xmlData);
     XmlDocument doc;
     try {
-      doc = XmlDocument.parse(utf8.decode(xmlData));
+      doc = XmlDocument.parse(xmlText);
     } catch (e) {
       emitLog(options, SkpLogLevel.debug, 'Failed to parse material.xml $xmlName: $e');
       return null;
@@ -817,7 +1091,8 @@ class Geometry {
         doc.findAllElements('material', namespaceUri: _matNs).firstOrNull;
     if (matElem == null) return null;
 
-    final matName = matElem.getAttribute('name') ?? 'unknown';
+    final matName =
+        _extractRawMaterialXmlName(xmlText) ?? matElem.getAttribute('name') ?? 'unknown';
     final r = int.tryParse(matElem.getAttribute('colorRed') ?? '') ?? 128;
     final g = int.tryParse(matElem.getAttribute('colorGreen') ?? '') ?? 128;
     final b = int.tryParse(matElem.getAttribute('colorBlue') ?? '') ?? 128;
@@ -842,10 +1117,82 @@ class Geometry {
       transparency: trans,
       colorized: colorized,
       colorizeType: colorizeType,
+      attributeDictionaries: _parseMaterialXmlAttributeDictionaries(matElem),
     );
 
     mat.texture = _extractTexture(zip, xmlName, matElem);
     return mat;
+  }
+
+  static Object? _decodeMaterialXmlAttrValue(XmlElement el, int depth) {
+    if (depth > 64) return null;
+    final vtype = (el.getAttribute('type') ?? '').trim();
+    if (vtype == '0') return null;
+    if (vtype == '11') {
+      return [
+        for (final ch in el.childElements)
+          _decodeMaterialXmlAttrValue(ch, depth + 1),
+      ];
+    }
+    if (vtype == '17' || vtype == '18') {
+      for (final ch in el.childElements) {
+        final local = ch.name.local;
+        if (local == 'point' || local == 'vector') {
+          final x = double.tryParse(ch.getAttribute('x') ?? '0');
+          final y = double.tryParse(ch.getAttribute('y') ?? '0');
+          final z = double.tryParse(ch.getAttribute('z') ?? '0');
+          if (x == null || y == null || z == null) return null;
+          return <double>[x, y, z];
+        }
+      }
+      return null;
+    }
+    final txt = el.innerText;
+    if (vtype == '10' || vtype.isEmpty) return txt;
+    if (vtype == '7') {
+      final low = txt.trim().toLowerCase();
+      return low != '0' && low != 'false' && low.isNotEmpty;
+    }
+    if (vtype == '2' || vtype == '3' || vtype == '4' || vtype == '9') {
+      return int.tryParse(txt.trim());
+    }
+    if (vtype == '5' || vtype == '6' || vtype == '12') {
+      return double.tryParse(txt.trim());
+    }
+    if (vtype == '8') {
+      final parsed = int.tryParse(txt.trim());
+      if (parsed == null) return null;
+      final packed = parsed & 0xFFFFFFFF;
+      return <int>[
+        packed & 0xFF,
+        (packed >> 8) & 0xFF,
+        (packed >> 16) & 0xFF,
+        (packed >> 24) & 0xFF,
+      ];
+    }
+    return txt;
+  }
+
+  static Map<String, Map<String, Object?>>
+      _parseMaterialXmlAttributeDictionaries(XmlElement matElem) {
+    final out = <String, Map<String, Object?>>{};
+    for (final ch in matElem.childElements) {
+      if (ch.name.local != 'AttributeDictionaries') continue;
+      for (final ad in ch.childElements) {
+        if (ad.name.local != 'AttributeDictionary') continue;
+        final dname = ad.getAttribute('name');
+        if (dname == null) continue;
+        final entries = <String, Object?>{};
+        for (final attrEl in ad.childElements) {
+          if (attrEl.name.local != 'Attribute') continue;
+          final akey = attrEl.getAttribute('key');
+          if (akey == null) continue;
+          entries[akey] = _decodeMaterialXmlAttrValue(attrEl, 0);
+        }
+        out[dname] = entries;
+      }
+    }
+    return out;
   }
 
   static RawTexture? _extractTexture(
@@ -856,6 +1203,19 @@ class Geometry {
     var filename = texElem.getAttribute('textureFilename') ?? '';
     final xScale = double.tryParse(texElem.getAttribute('xScale') ?? '') ?? 0.0;
     final yScale = double.tryParse(texElem.getAttribute('yScale') ?? '') ?? 0.0;
+    (int, int, int, int)? avgColor;
+    final avgRaw = (texElem.getAttribute('avgColor') ?? '').trim();
+    if (avgRaw.isNotEmpty && RegExp(r'^\d+$').hasMatch(avgRaw)) {
+      final packed = int.tryParse(avgRaw);
+      if (packed != null && packed >= 0 && packed <= 0xFFFFFFFF) {
+        avgColor = (
+          packed & 0xFF,
+          (packed >> 8) & 0xFF,
+          (packed >> 16) & 0xFF,
+          (packed >> 24) & 0xFF,
+        );
+      }
+    }
 
     final lastSlash = xmlName.lastIndexOf('/');
     final folder = lastSlash >= 0 ? xmlName.substring(0, lastSlash) : '';
@@ -863,95 +1223,238 @@ class Geometry {
     Uint8List? data;
     final entryNames = zip.files.map((f) => f.name).toSet();
 
-    final candidate = filename.isNotEmpty ? '$folder/$filename' : null;
-    if (candidate != null && entryNames.contains(candidate)) {
-      final candEntry = zip.findFile(candidate);
-      if (candEntry != null) {
-        Vff.validateEntrySize(candEntry);
-        data = candEntry.content;
-      }
-    } else {
-      for (final entry in zip.files) {
-        if (entry.name.startsWith('$folder/') &&
-            entry.name != xmlName &&
-            !entry.name.toLowerCase().endsWith('.xml')) {
-          Vff.validateEntrySize(entry);
-          data = entry.content;
-          if (filename.isEmpty) {
-            final s = entry.name.lastIndexOf('/');
-            filename = s >= 0 ? entry.name.substring(s + 1) : entry.name;
-          }
-          break;
-        }
-      }
-    }
-
-    if (data == null) {
-      final imgElem = texElem
-          .getElement('images', namespaceUri: _matNs)
-          ?.getElement('image', namespaceUri: _matNs);
-      var imgPath = imgElem?.getAttribute('path') ?? '';
-      imgPath = _lstripChars(imgPath, './');
-      for (final cand in [imgPath, '$folder/$imgPath']) {
+    // 1. Image named by textureFilename.
+    if (filename.isNotEmpty) {
+      final fnClean = _stripLeadingRelPrefix(filename);
+      final fnCandidates = <String>[
+        folder.isNotEmpty ? '$folder/$filename' : filename,
+        folder.isNotEmpty && fnClean.isNotEmpty ? '$folder/$fnClean' : fnClean,
+        fnClean,
+      ];
+      for (final cand in fnCandidates) {
         if (cand.isNotEmpty && entryNames.contains(cand)) {
           final candEntry = zip.findFile(cand);
           if (candEntry != null) {
             Vff.validateEntrySize(candEntry);
             data = candEntry.content;
           }
-          if (filename.isEmpty) {
-            final s = cand.lastIndexOf('/');
-            filename = s >= 0 ? cand.substring(s + 1) : cand;
-          }
-          break;
+          if (data != null) break;
         }
       }
     }
 
+    // 2. <mat:images><mat:image path="..."> (same folder or another material's folder).
+    if (data == null) {
+      final imagesElem = texElem.getElement('images', namespaceUri: _matNs);
+      if (imagesElem != null) {
+        for (final imgElem
+            in imagesElem.findElements('image', namespaceUri: _matNs)) {
+          final imgPath =
+              _stripLeadingRelPrefix(imgElem.getAttribute('path') ?? '');
+          if (imgPath.isEmpty) continue;
+          final candidates = <String>[
+            folder.isNotEmpty ? '$folder/$imgPath' : imgPath,
+            imgPath,
+          ];
+          for (final cand in candidates) {
+            if (cand.isNotEmpty && entryNames.contains(cand)) {
+              final candEntry = zip.findFile(cand);
+              if (candEntry != null) {
+                Vff.validateEntrySize(candEntry);
+                data = candEntry.content;
+              }
+              if (data != null) {
+                if (filename.isEmpty) {
+                  final s = cand.lastIndexOf('/');
+                  filename = s >= 0 ? cand.substring(s + 1) : cand;
+                }
+                break;
+              }
+            }
+          }
+          if (data != null) break;
+        }
+      }
+    }
+
+    // 3. Folder fallback — never pick a file listed by <mat:pbrMR> or thumbnail.*.
+    if (data == null) {
+      final excluded = <String>{};
+      final pbrElem = matElem.getElement('pbrMR', namespaceUri: _matNs);
+      if (pbrElem != null) {
+        for (final sub in pbrElem.descendantElements) {
+          for (final attrName in const <String>['path', 'file_name']) {
+            final rel =
+                _stripLeadingRelPrefix(sub.getAttribute(attrName) ?? '');
+            if (rel.isNotEmpty) {
+              excluded.add(rel);
+              if (folder.isNotEmpty) excluded.add('$folder/$rel');
+            }
+          }
+        }
+      }
+
+      final prefix = folder.isNotEmpty ? '$folder/' : '';
+      for (final entry in zip.files) {
+        if (!entry.isFile ||
+            !entry.name.startsWith(prefix) ||
+            entry.name == xmlName ||
+            entry.name.endsWith('/')) {
+          continue;
+        }
+        final s = entry.name.lastIndexOf('/');
+        final base = s >= 0 ? entry.name.substring(s + 1) : entry.name;
+        final baseLow = base.toLowerCase();
+        if (baseLow.endsWith('.xml') ||
+            baseLow == 'thumbnail' ||
+            baseLow.startsWith('thumbnail.')) {
+          continue;
+        }
+        if (excluded.contains(entry.name) || excluded.contains(base)) {
+          continue;
+        }
+        Vff.validateEntrySize(entry);
+        data = entry.content;
+        if (filename.isEmpty) {
+          filename = base;
+        }
+        break;
+      }
+    }
+
     return RawTexture(
-        filename: filename, xScale: xScale, yScale: yScale, data: data);
+        filename: filename,
+        xScale: xScale,
+        yScale: yScale,
+        data: data,
+        avgColor: avgColor);
   }
 
-  /// Matches Python's str.lstrip(chars): repeatedly strips any leading
-  /// character found in [chars], NOT the literal prefix "./".
-  static String _lstripChars(String s, String chars) {
-    int i = 0;
-    while (i < s.length && chars.contains(s[i])) i++;
-    return s.substring(i);
+  /// Normalises backslashes and strips leading `./` or `/` prefixes without
+  /// consuming a dot-prefixed basename such as `.png`.
+  static String _stripLeadingRelPrefix(String raw) {
+    var s = raw.replaceAll('\\', '/').trim();
+    while (true) {
+      if (s.startsWith('./')) {
+        s = s.substring(2);
+      } else if (s.startsWith('/')) {
+        s = s.substring(1);
+      } else {
+        break;
+      }
+    }
+    return s;
+  }
+
+  static String _decodeXmlEntitiesRaw(String raw) {
+    return raw.replaceAllMapped(_xmlEntityRegex, (m) {
+      final ent = m.group(1)!;
+      switch (ent) {
+        case 'lt':
+          return '<';
+        case 'gt':
+          return '>';
+        case 'amp':
+          return '&';
+        case 'apos':
+          return "'";
+        case 'quot':
+          return '"';
+        default:
+          if (ent.startsWith('#')) {
+            final hex = ent.length > 2 && (ent[1] == 'x' || ent[1] == 'X');
+            final cp =
+                int.tryParse(ent.substring(hex ? 2 : 1), radix: hex ? 16 : 10);
+            if (cp != null && cp >= 0 && cp <= 0x10FFFF) {
+              return String.fromCharCode(cp);
+            }
+          }
+          return m.group(0)!;
+      }
+    });
+  }
+
+  static String _getXmlAttr(String attrs, String attrName) {
+    final re = RegExp(
+        '(?:^|\\s)${RegExp.escape(attrName)}\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\')',
+        caseSensitive: false);
+    final m = re.firstMatch(attrs);
+    if (m == null) return '';
+    return _decodeXmlEntitiesRaw(m.group(1) ?? m.group(2) ?? '');
   }
 
   static RawStyle? parseStyleXml(Uint8List xmlData, [String xmlName = '', ParseOptions? options]) {
-    XmlDocument doc;
+    String xmlText;
     try {
-      doc = XmlDocument.parse(utf8.decode(xmlData));
+      xmlText = utf8.decode(xmlData);
+      XmlDocument.parse(xmlText);
     } catch (e) {
       emitLog(options, SkpLogLevel.debug, 'Failed to parse style.xml $xmlName: $e');
       return null;
     }
 
-    final styleEl = doc.rootElement.getElement('style', namespaceUri: _styleNs);
-    if (styleEl == null) return null;
+    final sm = _styleOpenTagRegex.firstMatch(xmlText);
+    if (sm == null) return null;
+    final sAttrs = sm.group(1)!;
+    final name = _getXmlAttr(sAttrs, 'name');
+    final description = _getXmlAttr(sAttrs, 'desc');
+    final folder =
+        xmlName.length > 17 ? xmlName.substring(7, xmlName.length - 10) : '';
 
-    final colors = <String, (int, int, int)>{};
-    for (final item in styleEl.findElements('item', namespaceUri: _styleNs)) {
-      final iid = item.getAttribute('id');
-      final variant = item.getElement('variant', namespaceUri: _typesNs);
-      if ((iid == '2002' || iid == '2003') &&
-          variant != null &&
-          variant.innerText.isNotEmpty) {
-        final signed = int.tryParse(variant.innerText);
+    final colors = <int, (int, int, int)>{};
+    final items = <int, StyleItem>{};
+    for (final im in _styleItemRegex.allMatches(xmlText)) {
+      final idStr = _getXmlAttr(im.group(1)!, 'id');
+      final iid = int.tryParse(idStr);
+      if (iid == null || iid < 0) continue;
+      final vm = _styleVariantRegex.firstMatch(im.group(2)!);
+      if (vm == null) continue;
+      final typeStr = _getXmlAttr(vm.group(1)!, 'type');
+      final vtype = int.tryParse(typeStr) ?? 0;
+      final vval = vm.group(2)!.replaceAll(RegExp(r'^[ \t\r\n]+|[ \t\r\n]+$'), '');
+      if (iid == 2002 || iid == 2003) {
+        final signed = int.tryParse(vval);
         if (signed != null) {
           final v = signed & 0xFFFFFFFF;
-          colors[iid!] = (v & 255, (v >> 8) & 255, (v >> 16) & 255);
+          colors[iid] = (v & 255, (v >> 8) & 255, (v >> 16) & 255);
         }
       }
+      items[iid] = StyleItem(type: vtype, value: vval);
     }
 
     return RawStyle(
-      name: styleEl.getAttribute('name') ?? '',
-      frontColor: colors['2002'],
-      backColor: colors['2003'],
+      name: name,
+      description: description,
+      frontColor: colors[2002],
+      backColor: colors[2003],
+      items: items,
+      folder: folder,
     );
+  }
+
+  static (String? uniformLayer, bool hasUntaggedFace) summarizeFaceLayers(
+    GeometryBuilder builder,
+    Map<int, String> layerIdToName,
+  ) {
+    if (builder.faces.isEmpty) return (null, false);
+    var allSame = true;
+    var hasUntagged = false;
+    String? commonName;
+    for (final f in builder.faces.values) {
+      final lid = f.layerId;
+      final fname = (lid != null && lid != 0) ? (layerIdToName[lid] ?? '') : '';
+      if (fname.isNotEmpty && fname != 'Layer0') {
+        if (commonName == null) {
+          commonName = fname;
+        } else if (commonName != fname) {
+          allSame = false;
+        }
+      } else {
+        allSame = false;
+        hasUntagged = true;
+      }
+    }
+    return (allSame ? commonName : null, hasUntagged);
   }
 }
 

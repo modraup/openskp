@@ -56,6 +56,7 @@ std::string to_ply_ascii(const Scene& scene) {
   std::size_t total_vertices = 0;
   std::size_t total_faces = 0;
   for (const auto& prim : scene.glb_primitives) {
+    if (prim.unpainted_back) continue;
     total_vertices += prim.positions.size() / 3;
     total_faces += prim.indices.size() / 3;
   }
@@ -84,12 +85,14 @@ std::string to_ply_ascii(const Scene& scene) {
   ss << "end_header\n";
 
   for (const auto& prim : scene.glb_primitives) {
+    if (prim.unpainted_back) continue;
+    const auto positions = world_positions(prim);
     ColorRgba color = get_material_rgba(scene, prim.material_index);
-    std::size_t vert_count = prim.positions.size() / 3;
+    std::size_t vert_count = positions.size() / 3;
     for (std::size_t i = 0; i < vert_count; ++i) {
-      double px = prim.positions[i * 3];
-      double py = prim.positions[i * 3 + 1];
-      double pz = prim.positions[i * 3 + 2];
+      double px = positions[i * 3];
+      double py = positions[i * 3 + 1];
+      double pz = positions[i * 3 + 2];
 
       double nx = (i * 3 < prim.normals.size()) ? prim.normals[i * 3] : 0.0;
       double ny = (i * 3 + 1 < prim.normals.size()) ? prim.normals[i * 3 + 1] : 0.0;
@@ -107,6 +110,7 @@ std::string to_ply_ascii(const Scene& scene) {
 
   std::size_t vert_offset = 0;
   for (const auto& prim : scene.glb_primitives) {
+    if (prim.unpainted_back) continue;
     std::size_t tri_count = prim.indices.size() / 3;
     for (std::size_t i = 0; i < tri_count; ++i) {
       std::uint32_t i0 = prim.indices[i * 3] + static_cast<std::uint32_t>(vert_offset);
@@ -125,6 +129,7 @@ std::vector<std::uint8_t> to_ply_binary(const Scene& scene) {
   std::size_t total_vertices = 0;
   std::size_t total_faces = 0;
   for (const auto& prim : scene.glb_primitives) {
+    if (prim.unpainted_back) continue;
     total_vertices += prim.positions.size() / 3;
     total_faces += prim.indices.size() / 3;
   }
@@ -159,12 +164,14 @@ std::vector<std::uint8_t> to_ply_binary(const Scene& scene) {
   data.insert(data.end(), header_text.begin(), header_text.end());
 
   for (const auto& prim : scene.glb_primitives) {
+    if (prim.unpainted_back) continue;
+    const auto positions = world_positions(prim);
     ColorRgba color = get_material_rgba(scene, prim.material_index);
-    std::size_t vert_count = prim.positions.size() / 3;
+    std::size_t vert_count = positions.size() / 3;
     for (std::size_t i = 0; i < vert_count; ++i) {
-      float px = static_cast<float>(prim.positions[i * 3]);
-      float py = static_cast<float>(prim.positions[i * 3 + 1]);
-      float pz = static_cast<float>(prim.positions[i * 3 + 2]);
+      float px = static_cast<float>(positions[i * 3]);
+      float py = static_cast<float>(positions[i * 3 + 1]);
+      float pz = static_cast<float>(positions[i * 3 + 2]);
 
       float nx = (i * 3 < prim.normals.size()) ? static_cast<float>(prim.normals[i * 3]) : 0.0f;
       float ny =
@@ -195,6 +202,7 @@ std::vector<std::uint8_t> to_ply_binary(const Scene& scene) {
 
   std::size_t vert_offset = 0;
   for (const auto& prim : scene.glb_primitives) {
+    if (prim.unpainted_back) continue;
     std::size_t tri_count = prim.indices.size() / 3;
     for (std::size_t i = 0; i < tri_count; ++i) {
       std::int32_t i0 =

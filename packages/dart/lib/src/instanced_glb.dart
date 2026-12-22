@@ -2,7 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'glb_textures.dart' show SkpImageCodec, resolveGltfTextures;
 import 'instanced_scene.dart';
+import 'observability.dart' show SkpLogLevel;
 import 'scene.dart' show SceneTexture;
 
 /// glTF's chunk-length fields are uint32 - a GLB file's total size (and
@@ -15,7 +17,7 @@ const int _glbSizeLimit = 0xFFFFFFFF;
 /// buffer exactly once, and every placement is a glTF node whose `mesh`
 /// points at it.
 ///
-/// This is what [toGlb] cannot do from a baked Scene, whose primitives
+/// This is what `toGlb` cannot do from a baked Scene, whose primitives
 /// already have the world transform folded into their vertex data - there
 /// is nothing left to share. Here, a component placed 1,000 times
 /// contributes one copy of its vertex/index buffers plus 1,000 node
@@ -24,17 +26,144 @@ const int _glbSizeLimit = 0xFFFFFFFF;
 /// A definition that resolves to several materials becomes ONE glTF mesh
 /// with several primitives (the normal glTF representation), not several
 /// nodes - matching the TypeScript reference implementation
-/// (instanced-glb.ts, openskp#200). [toGlb] is untouched and still
+/// (instanced-glb.ts, openskp#200). `toGlb` is untouched and still
 /// produces exactly what it always has.
 ///
 /// [textures]: embed the scene's texture images in the GLB and point each
 /// textured material's `baseColorTexture` at them. Off by default,
-/// matching [toGlb]'s own `textures` parameter.
-Uint8List toInstancedGlb(InstancedScene scene, {bool textures = false}) {
-  final resources = scene.meshResources;
-  final rawMaterials = scene.gltfMaterials;
-  final sceneTextures = textures ? scene.textures : <SceneTexture>[];
-  final materials = textures ? rawMaterials : _stripTextureRefs(rawMaterials);
+/// matching `toGlb`'s own `textures` parameter.
+///
+/// [imageCodec]: optional synchronous [SkpImageCodec] used to decode and
+/// re-encode colorized JPEG textures at quality 95 when [textures] is `true`
+/// (colorized PNG textures are baked natively via `package:archive`).
+///
+/// [onLog]: optional callback receiving warnings (for example, when a
+/// non-PNG/JPEG texture kept via `ParseOptions(originalTextures: true)` is
+/// omitted from the GLB).
+///
+/// [includeHidden]: include hidden component/group placements
+/// (`InstancedNode.hidden == true`) and everything below them. Off by default,
+/// matching `toGlb`: hidden nodes and any meshes, materials, or textures used
+/// only by them are omitted.
+Uint8List toInstancedGlb(
+  InstancedScene scene, {
+  bool textures = false,
+  SkpImageCodec? imageCodec,
+  void Function(SkpLogLevel level, String message)? onLog,
+  bool includeHidden = false,
+}) {
+  bool hasHiddenNode(InstancedNode node) {
+    if (node.hidden == true) return true;
+    for (final child in node.children) {
+      if (hasHiddenNode(child)) return true;
+    }
+    return false;
+  }
+
+  Set<String> collectVisibleResourceIds(InstancedNode root) {
+    final used = <String>{};
+    void walk(InstancedNode node) {
+      if (node.hidden == true) return;
+      if (node.meshResourceId != null) used.add(node.meshResourceId!);
+      for (final child in node.children) {
+        walk(child);
+      }
+    }
+
+    walk(root);
+    return used;
+  }
+
+  final allResources = scene.meshResources;
+  final allMaterials = scene.gltfMaterials;
+  final allTextures = scene.textures;
+  final filterHidden = !includeHidden && hasHiddenNode(scene.sceneHierarchy);
+
+  var resources = allResources;
+  var rawMaterials = allMaterials;
+  var rawTextures = allTextures;
+  Map<int, int>? matIndexMap;
+
+  if (filterHidden) {
+    final visibleIds = collectVisibleResourceIds(scene.sceneHierarchy);
+    resources = [
+      for (final r in allResources)
+        if (visibleIds.contains(r.id)) r,
+    ];
+
+    final usedMatIndices = <int>{};
+    for (final res in resources) {
+      for (final prim in res.primitives) {
+        if (prim.materialIndex >= 0 && prim.materialIndex < allMaterials.length) {
+          usedMatIndices.add(prim.materialIndex);
+        }
+      }
+    }
+    matIndexMap = <int, int>{};
+    final keptRawMaterials = <Map<String, dynamic>>[];
+    for (var i = 0; i < allMaterials.length; i++) {
+      if (usedMatIndices.contains(i)) {
+        matIndexMap[i] = keptRawMaterials.length;
+        keptRawMaterials.add(allMaterials[i]);
+      }
+    }
+
+    final usedTexIndices = <int>{};
+    for (final mat in keptRawMaterials) {
+      final pbr = mat['pbrMetallicRoughness'];
+      if (pbr is Map<String, dynamic>) {
+        final texRef = pbr['baseColorTexture'];
+        if (texRef is Map<String, dynamic>) {
+          final idx = texRef['index'];
+          if (idx is int && idx >= 0 && idx < allTextures.length) {
+            usedTexIndices.add(idx);
+          }
+        }
+      }
+    }
+    final texIndexMap = <int, int>{};
+    final keptTextures = <SceneTexture>[];
+    for (var i = 0; i < allTextures.length; i++) {
+      if (usedTexIndices.contains(i)) {
+        texIndexMap[i] = keptTextures.length;
+        keptTextures.add(allTextures[i]);
+      }
+    }
+
+    rawTextures = keptTextures;
+    rawMaterials = [
+      for (final mat in keptRawMaterials)
+        () {
+          final pbr = mat['pbrMetallicRoughness'];
+          if (pbr is Map<String, dynamic>) {
+            final texRef = pbr['baseColorTexture'];
+            if (texRef is Map<String, dynamic>) {
+              final idx = texRef['index'];
+              if (idx is int) {
+                final mapped = texIndexMap[idx];
+                if (mapped != null && mapped != idx) {
+                  final newMat = Map<String, dynamic>.from(mat);
+                  final newPbr = Map<String, dynamic>.from(pbr);
+                  newPbr['baseColorTexture'] =
+                      Map<String, dynamic>.from(texRef)..['index'] = mapped;
+                  newMat['pbrMetallicRoughness'] = newPbr;
+                  return newMat;
+                }
+              }
+            }
+          }
+          return mat;
+        }(),
+    ];
+  }
+
+  final (sceneTextures, materials) = resolveGltfTextures(
+    rawTextures,
+    rawMaterials,
+    textures,
+    onLog,
+    imageCodec,
+  );
 
   var totalBinaryLength = 0;
   for (final res in resources) {
@@ -81,8 +210,10 @@ Uint8List toInstancedGlb(InstancedScene scene, {bool textures = false}) {
       }
 
       final uvByteOffset = byteOffset;
-      for (final v in prim.uvs) {
-        binaryBuffer.setFloat32(byteOffset, v, Endian.little);
+      for (var i = 0; i < prim.uvs.length; i++) {
+        // glTF's V runs down the image, SketchUp's up.
+        final v = prim.uvs[i];
+        binaryBuffer.setFloat32(byteOffset, i.isOdd ? 1.0 - v : v, Endian.little);
         byteOffset += 4;
       }
 
@@ -155,7 +286,9 @@ Uint8List toInstancedGlb(InstancedScene scene, {bool textures = false}) {
           'POSITION': posAccessorIdx, 'NORMAL': normAccessorIdx, 'TEXCOORD_0': uvAccessorIdx,
         },
         'indices': indAccessorIdx,
-        'material': prim.materialIndex,
+        'material': matIndexMap != null
+            ? (matIndexMap[prim.materialIndex] ?? prim.materialIndex)
+            : prim.materialIndex,
       });
     }
 
@@ -180,7 +313,7 @@ Uint8List toInstancedGlb(InstancedScene scene, {bool textures = false}) {
     return true;
   }
 
-  int emitNode(InstancedNode node) {
+  int emitNode(InstancedNode node, {bool isRoot = false}) {
     final idx = gltfNodes.length;
     final gltfNode = <String, dynamic>{};
     if (node.name.isNotEmpty) {
@@ -193,18 +326,28 @@ Uint8List toInstancedGlb(InstancedScene scene, {bool textures = false}) {
     // anyway just costs bytes on every node of a large scene.
     if (!isIdentity(node.matrix)) gltfNode['matrix'] = node.matrix;
 
+    if (filterHidden && isRoot && node.hidden == true) {
+      gltfNodes.add(gltfNode);
+      return idx;
+    }
+
     final meshIdx = node.meshResourceId != null ? meshIndexById[node.meshResourceId] : null;
     if (meshIdx != null) gltfNode['mesh'] = meshIdx;
 
     gltfNodes.add(gltfNode);
 
     if (node.children.isNotEmpty) {
-      gltfNode['children'] = node.children.map(emitNode).toList();
+      final childIndices = <int>[];
+      for (final child in node.children) {
+        if (filterHidden && child.hidden == true) continue;
+        childIndices.add(emitNode(child));
+      }
+      if (childIndices.isNotEmpty) gltfNode['children'] = childIndices;
     }
     return idx;
   }
 
-  final rootIdx = emitNode(scene.sceneHierarchy);
+  final rootIdx = emitNode(scene.sceneHierarchy, isRoot: true);
 
   final gltfImages = <Map<String, dynamic>>[];
   final gltfTextures = <Map<String, dynamic>>[];
@@ -246,29 +389,24 @@ Uint8List toInstancedGlb(InstancedScene scene, {bool textures = false}) {
   return _createGlb(gltfJson, bufferBytes);
 }
 
-/// Materials with every `baseColorTexture` reference removed - a copy,
-/// never mutating the input. Mirrors glb.dart's own `_stripTextureRefs`
-/// exactly (duplicated rather than shared, matching the TypeScript
-/// reference's own instanced-glb.ts, which duplicates this from index.ts
-/// too).
-List<Map<String, dynamic>> _stripTextureRefs(List<Map<String, dynamic>> materials) {
-  final needsCopy = materials.any((m) {
-    final pbr = m['pbrMetallicRoughness'] as Map<String, dynamic>?;
-    return pbr != null && pbr.containsKey('baseColorTexture');
-  });
-  if (!needsCopy) return materials;
-
-  return materials.map((m) {
-    final pbr = m['pbrMetallicRoughness'] as Map<String, dynamic>?;
-    if (pbr == null || !pbr.containsKey('baseColorTexture')) return m;
-    final newPbr = Map<String, dynamic>.from(pbr)..remove('baseColorTexture');
-    return Map<String, dynamic>.from(m)..['pbrMetallicRoughness'] = newPbr;
-  }).toList();
-}
-
 /// Serializes an [InstancedScene] to GLB and writes it to [path].
-void exportInstancedGlb(InstancedScene scene, String path, {bool textures = false}) {
-  File(path).writeAsBytesSync(toInstancedGlb(scene, textures: textures));
+void exportInstancedGlb(
+  InstancedScene scene,
+  String path, {
+  bool textures = false,
+  SkpImageCodec? imageCodec,
+  void Function(SkpLogLevel level, String message)? onLog,
+  bool includeHidden = false,
+}) {
+  File(path).writeAsBytesSync(
+    toInstancedGlb(
+      scene,
+      textures: textures,
+      imageCodec: imageCodec,
+      onLog: onLog,
+      includeHidden: includeHidden,
+    ),
+  );
 }
 
 Uint8List _createGlb(Map<String, dynamic> json, Uint8List binaryBuffer) {

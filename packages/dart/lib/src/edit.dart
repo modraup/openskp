@@ -1,19 +1,18 @@
 /// Load an existing legacy-format `.skp` file and rebuild it as a new,
 /// independent [SkpBuilder].
 ///
-/// [create] only ever builds a brand-new file by splicing new geometry into
-/// its own bundled blank scaffold - there is no way to append to or patch
-/// an arbitrary existing file's bytes in place, because real SketchUp
-/// itself doesn't do that either: it fully re-serializes the whole
-/// document on every save, so there is no stable "original bytes +
-/// appended bytes" structure to target for a file this project didn't
-/// create.
+/// [create] only ever builds a brand-new file starting from the empty classic
+/// v17 document built in code by `blank_document.dart` - there is no way to
+/// append to or patch an arbitrary existing file's bytes in place, because real
+/// SketchUp itself doesn't do that either: it fully re-serializes the whole
+/// document on every save, so there is no stable "original bytes + appended
+/// bytes" structure to target for a file this project didn't create.
 ///
 /// This module takes the other viable approach instead: fully parse the
 /// existing file with this package's own reader ([legacy], already
 /// comprehensive), then *replay* everything it understood back through the
 /// writer's own public API (materials, layers, every component definition,
-/// every face/instance) to produce a brand-new file - not a byte-patched
+/// every face/instance, construction points and lines) to produce a brand-new file - not a byte-patched
 /// copy of the original, but a freshly-built one with equivalent content,
 /// to which the caller can add more geometry before saving. Ported
 /// field-for-field from `openskp.edit` (Python).
@@ -37,7 +36,7 @@
 /// scoped limitation, not an oversight - see [create]'s own doc comment
 /// for why):
 ///
-/// * Only a **legacy-format** (SketchUp 2013-2020) source file is accepted
+/// * Only a **legacy-format** (SketchUp 3 to 2020) source file is accepted
 ///   - [create] never writes any other format, so a modern VFF (2021+)
 ///   source can't be faithfully round-tripped through it.
 /// * Per-edge `hidden`/`soft`/`smooth` flags are applied per-FACE, not
@@ -52,25 +51,25 @@
 /// * Per-face material/layer painting: only a face's front/back *material*
 ///   is replayed - this package's reader doesn't expose a per-face layer
 ///   assignment at all.
-/// * Every placed thing (originally a group or a component instance alike)
-///   is replayed as a plain component instance - structurally simpler, and
-///   visually identical, but no longer shows as a "Group" in SketchUp's
-///   Outliner afterward.
-/// * Section planes, text entities, and dimensions aren't carried over at
-///   all - the writer has no support for any of these entity types.
+/// * Section planes, text entities, and dimensions aren't carried over on
+///   replay (only faces, instances, groups, and replayable construction guides are).
 /// * A circle/arc/polyline's original `CArcCurve`/`CCurve` grouping is
 ///   lost - this package's reader doesn't preserve that grouping in its
 ///   public [Face]/[Edge] model, so a round-tripped circle becomes an
 ///   ordinary straight-edged face.
-/// * Definition-level and face-level custom attributes aren't reproduced -
-///   the reader's public model doesn't expose either (only an instance's
-///   own `properties` are).
+/// * Standalone per-edge custom attribute dictionaries aren't replayed -
+///   [create] builds edges implicitly via polygon `addFace` calls rather than
+///   standalone `addEdge` records. Custom attribute dictionaries on the model,
+///   component definitions, instances, groups, faces, materials, and layers
+///   are preserved with their typed values.
 library;
 
 import 'dart:io';
 import 'dart:math';
 
+import 'blank_document.dart';
 import 'create.dart';
+import 'face_groups.dart' show computeFaceUv, faceUvBasis;
 import 'legacy.dart';
 import 'model.dart';
 import 'parser.dart';
@@ -94,31 +93,33 @@ class OpenExistingResult {
 ///
 /// Throws [SkpWriteError] if [path] isn't a legacy-format file.
 OpenExistingResult openExisting(String path) {
-  final raf = File(path).openSync();
-  final headLen = min(raf.lengthSync(), 0x200);
-  final head = raf.readSync(headLen);
-  raf.closeSync();
-  if (!Legacy.isLegacy(head)) {
+  final raw = File(path).readAsBytesSync();
+  if (!Legacy.isLegacy(raw)) {
     throw SkpWriteError(
-      "'$path' is not a legacy-format (SketchUp 2013-2020) .skp file - "
+      "'$path' is not a legacy-format (SketchUp 3 to 2020) .skp file - "
       'openskp.create only ever writes that format, so only a legacy-format '
       'source file can be rebuilt through it (see this library\'s own doc '
       "comment for why an arbitrary existing file can't simply be patched)",
     );
   }
-  final model = SkpFile.open(path).parse();
+  final model = SkpFile.fromBuffer(raw).parse();
+  final defaults = extractClassicDefaults(raw, model);
   final warnings = <String>[];
-  final builder = create();
+  final builder = SkpBuilder(buildBlankV17(defaults), defaults.hasModelGuid);
 
   final materialSlots = _replayMaterials(builder, model, warnings);
   final layerSlots = <String, int>{
-    for (final layer in model.layers)
-      layer.name: builder.addLayer(
-        layer.name,
-        color: [layer.colorR, layer.colorG, layer.colorB],
-        hidden: layer.hidden,
-      ),
+    'Layer0': builder.registerBuiltInLayer0(),
   };
+  for (final layer in model.layers) {
+    if (layer.name == 'Layer0') continue;
+    layerSlots[layer.name] = builder.addLayer(
+      layer.name,
+      color: [layer.colorR, layer.colorG, layer.colorB],
+      hidden: layer.hidden,
+      typedAttributeDicts: layer.typedAttributeDictionaries,
+    );
+  }
 
   final defBuilders = <int, ComponentDefinitionBuilder>{};
   for (final defId in _definitionOrder(model)) {
@@ -134,9 +135,17 @@ OpenExistingResult openExisting(String path) {
     // component definitions (unlike Components, which SketchUp
     // auto-names), so an empty name is common in real files - same
     // reasoning as _replayInstance's own name handling below.
-    final db = builder.addComponentDefinition(defn.name, (b) {
-      _replayBody(b, defn, model, materialSlots, layerSlots, warnings, context, defBuilders);
-    });
+    final db = builder.addComponentDefinition(
+      defn.name,
+      (b) {
+        _replayBody(b, defn, model, materialSlots, layerSlots, warnings, context, defBuilders);
+      },
+      typedAttributeDicts: defn.typedAttributeDictionaries,
+      guid: defn.guid.isNotEmpty ? defn.guid : null,
+      isGroup: defn.isGroup,
+      alwaysFacesCamera: defn.alwaysFacesCamera,
+      shadowsFaceSun: defn.shadowsFaceSun,
+    );
     defBuilders[defId] = db;
   }
 
@@ -163,15 +172,18 @@ Map<Material, int> _replayMaterials(SkpBuilder builder, SkpModel model, List<Str
       final tmpFile = File('${tmpDir.path}${Platform.pathSeparator}texture$suffix');
       tmpFile.writeAsBytesSync(texData);
       try {
-        // appliedHeight: 1.0 - every textured face is now replayed with
-        // an explicit frontUv/backUv (see _replayUv), whose pins already
-        // bake in the SOURCE's real tile size via computeFaceUv - the
-        // material's own stored applied height must be a no-op divisor
-        // (1.0) or the read-side UV formula divides by it a second time.
-        // This happens to match addTextureMaterial's own default too, but
-        // is kept explicit here since it's a hard requirement of this
-        // call site specifically, not just a safe default.
-        slot = builder.addTextureMaterial(mat.name, tmpFile.path, appliedHeight: 1.0);
+        // The source's real applied size travels with the material, and the
+        // replayed pins - in tiles, from computeFaceUv - are scaled by it
+        // inside addFace, so the read-side division by the applied size
+        // lands back on the same UV.
+        slot = builder.addTextureMaterial(
+          mat.name,
+          tmpFile.path,
+          appliedHeight: _tileDimension(tex.height),
+          appliedWidth: _tileDimension(tex.width),
+          filename: tex.filename,
+          typedAttributeDicts: mat.typedAttributeDictionaries,
+        );
       } finally {
         tmpDir.deleteSync(recursive: true);
       }
@@ -182,7 +194,11 @@ Map<Material, int> _replayMaterials(SkpBuilder builder, SkpModel model, List<Str
       if (tex != null) {
         warnings.add("material '${mat.name}': texture image data missing - replayed as solid color");
       }
-      slot = builder.addMaterial(mat.name, [mat.color.$1, mat.color.$2, mat.color.$3, mat.color.$4]);
+      slot = builder.addMaterial(
+        mat.name,
+        [mat.color.$1, mat.color.$2, mat.color.$3, mat.color.$4],
+        typedAttributeDicts: mat.typedAttributeDictionaries,
+      );
     }
     slots[mat] = slot;
   }
@@ -242,6 +258,23 @@ Map<int, (int, int)> _edgeMap(Definition defn) {
   return {for (final e in defn.edges.entries) e.key: (e.value.v1Id, e.value.v2Id)};
 }
 
+bool _isReplayableConstructionLine(ConstructionLine cl) {
+  if (cl.start != null && cl.end != null) {
+    final s = cl.start!, e = cl.end!;
+    final dx = e.$1 - s.$1, dy = e.$2 - s.$2, dz = e.$3 - s.$3;
+    final length = sqrt(dx * dx + dy * dy + dz * dz);
+    return length.isFinite && length > 0.0;
+  }
+  if (cl.start == null && cl.end == null) {
+    final p = cl.point;
+    if (!p.$1.isFinite || !p.$2.isFinite || !p.$3.isFinite) return false;
+    final d = cl.direction;
+    final dlen = sqrt(d.$1 * d.$1 + d.$2 * d.$2 + d.$3 * d.$3);
+    return dlen.isFinite && dlen > 0.0;
+  }
+  return false;
+}
+
 bool _definitionHasContent(Definition defn, Map<int, ComponentDefinitionBuilder> defBuilders) {
   final edges = _edgeMap(defn);
   for (final face in defn.faces.values) {
@@ -251,16 +284,18 @@ bool _definitionHasContent(Definition defn, Map<int, ComponentDefinitionBuilder>
   for (final inst in defn.instances) {
     if (inst.refIdx != null && defBuilders.containsKey(inst.refIdx)) return true;
   }
+  if (defn.constructionPoints.isNotEmpty) return true;
+  if (defn.constructionLines.any(_isReplayableConstructionLine)) return true;
   return false;
 }
 
-/// Replay one definition's (or the root's) own faces and instances onto
-/// [target] - an [SkpBuilder] for the root, or a [ComponentDefinitionBuilder]
-/// for a nested definition; both satisfy [GeometryHost] the same shape this
-/// calls generically. [defBuilders] resolves instance references - by the
-/// time any definition is opened (topological order, see
-/// [_definitionOrder]) every OTHER definition its own instances could
-/// reference is already in it.
+/// Replay one definition's (or the root's) own faces, instances, and
+/// construction geometry onto [target] - an [SkpBuilder] for the root, or a
+/// [ComponentDefinitionBuilder] for a nested definition; both satisfy
+/// [GeometryHost] the same shape this calls generically. [defBuilders]
+/// resolves instance references - by the time any definition is opened
+/// (topological order, see [_definitionOrder]) every OTHER definition its
+/// own instances could reference is already in it.
 void _replayBody(
   GeometryHost target,
   Definition defn,
@@ -277,6 +312,28 @@ void _replayBody(
   }
   for (final inst in defn.instances) {
     _replayInstance(target, inst, defBuilders, materialSlots, layerSlots, model, warnings, context);
+  }
+  for (final cp in defn.constructionPoints) {
+    final cpLayer = cp.layer.isNotEmpty ? layerSlots[cp.layer] : null;
+    try {
+      target.addConstructionPoint(cp.position, layer: cpLayer, hidden: cp.hidden);
+    } on SkpWriteError catch (exc) {
+      warnings.add('$context: construction point skipped ($exc)');
+    }
+  }
+  for (final cl in defn.constructionLines) {
+    final clLayer = cl.layer.isNotEmpty ? layerSlots[cl.layer] : null;
+    try {
+      if (cl.start != null && cl.end != null) {
+        target.addConstructionLine(cl.start!, point2: cl.end!, layer: clLayer, hidden: cl.hidden);
+      } else if (cl.start == null && cl.end == null) {
+        target.addConstructionLine(cl.point, direction: cl.direction, layer: clLayer, hidden: cl.hidden);
+      } else {
+        warnings.add('$context: half-bounded construction line skipped');
+      }
+    } on SkpWriteError catch (exc) {
+      warnings.add('$context: construction line skipped ($exc)');
+    }
   }
 }
 
@@ -348,6 +405,7 @@ void _replayFace(
       backUv: backUv,
       attributes: null,
       attributeDictName: 'attributes',
+      typedAttributeDicts: face.typedAttributeDictionaries,
       autoTriangulate: false,
       holes: holes,
     );
@@ -385,12 +443,9 @@ List<Point3>? _nonCollinearTriple(List<Point3> points) {
 }
 
 /// Explicit frontUv/backUv for EVERY textured face, not just already-
-/// positioned ones - _computeFaceUv already computes the correct final UV
-/// for the untouched-projection case too (uvTransform is null) using the
-/// source's real tile size, so this reproduces a default-projected face's
-/// true rendering exactly without needing the material's own applied
-/// width/height to match (which, post-replay, is intentionally 1.0 - see
-/// _replayMaterials).
+/// positioned ones - [computeFaceUv] computes final tile UVs for both
+/// positioned and untouched-projection faces, which `addFace` scales back
+/// by the material's applied width and height.
 List<(Point3, (double, double))>? _replayUv(
   int? materialId,
   List<double>? uvTransform,
@@ -412,12 +467,12 @@ List<(Point3, (double, double))>? _replayUv(
   if (normal == null) return null;
   final tileW = _tileDimension(mat!.texture!.width);
   final tileH = _tileDimension(mat.texture!.height);
-  final (xr, yr) = _faceUvBasis(normal);
+  final (xr, yr) = faceUvBasis(normal);
   final sample = _nonCollinearTriple(points);
   if (sample == null) return null; // every vertex triple collinear - a sliver face
   final pairs = <(Point3, (double, double))>[];
   for (final p in sample) {
-    final uv = _computeFaceUv(p, xr, yr, uvTransform, tileW, tileH);
+    final uv = computeFaceUv(p, xr, yr, uvTransform, tileW, tileH);
     pairs.add((p, uv));
   }
   return pairs;
@@ -452,6 +507,12 @@ void _replayInstance(
   }
   final material = _materialSlot(inst.materialId, model, materialSlots);
   final layer = inst.layer.isNotEmpty ? layerSlots[inst.layer] : null;
+  final hasTypedDicts = inst.typedAttributeDictionaries.isNotEmpty;
+  final fallbackProps = !hasTypedDicts && inst.properties.isNotEmpty
+      ? Map<String, Object>.from(inst.properties)
+      : null;
+  final refDefn = inst.refIdx != null ? model.definitions[inst.refIdx] : null;
+  final isGroup = inst.isGroup || (refDefn != null && refDefn.isGroup);
   try {
     // name: inst.name, not `inst.name.isNotEmpty ? inst.name : null` - an
     // explicit empty string is a real, valid instance name (SketchUp
@@ -461,80 +522,38 @@ void _replayInstance(
     // only triggers on null, so passing '' through must not be converted
     // to null here or that name gets silently replaced with the
     // definition's own name instead.
-    target.addInstance(
-      defBuilder,
-      name: inst.name,
-      translation: translation,
-      matrix3x3: matrix3x3,
-      rotation: null,
-      material: material,
-      layer: layer,
-      attributes: inst.properties.isNotEmpty ? Map<String, Object>.from(inst.properties) : null,
-      attributeDictName: 'dynamic_attributes',
-      hidden: inst.hidden,
-    );
+    if (isGroup) {
+      target.addGroupInstance(
+        defBuilder,
+        name: inst.name,
+        translation: translation,
+        matrix3x3: matrix3x3,
+        rotation: null,
+        material: material,
+        layer: layer,
+        attributes: fallbackProps,
+        attributeDictName: 'dynamic_attributes',
+        typedAttributeDicts: inst.typedAttributeDictionaries,
+        hidden: inst.hidden,
+      );
+    } else {
+      target.addInstance(
+        defBuilder,
+        name: inst.name,
+        translation: translation,
+        matrix3x3: matrix3x3,
+        rotation: null,
+        material: material,
+        layer: layer,
+        attributes: fallbackProps,
+        attributeDictName: 'dynamic_attributes',
+        typedAttributeDicts: inst.typedAttributeDictionaries,
+        hidden: inst.hidden,
+      );
+    }
   } on SkpWriteError catch (exc) {
     warnings.add("$context: instance '${inst.name}' skipped ($exc)");
   }
-}
-
-// ── UV-basis helpers for replaying an already-stored uvTransform ──────────
-//
-// Distinct from create.dart's own `_faceUvBasis` (which derives a basis
-// from a face's first edge, for ENCODING a caller-chosen positioning): this
-// is the READ-side convention (normal-only, Z-cross based) the parser
-// itself used to interpret a face's stored uvTransform, duplicated here
-// (matching scene.dart's private helpers of the same name/shape, and
-// Python's edit.py, which imports these from openskp.scene directly) so
-// replay recovers the same sample UV coordinates the original file encoded.
-
-List<double> _invert3x3(List<double> m) {
-  final a = m[0], b = m[1], c = m[2];
-  final d = m[3], e = m[4], f = m[5];
-  final g = m[6], h = m[7], i = m[8];
-  final det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-  if (det.abs() < 1e-12) {
-    return [1, 0, 0, 0, 1, 0, 0, 0, 1];
-  }
-  final invDet = 1 / det;
-  return [
-    (e * i - f * h) * invDet, (c * h - b * i) * invDet, (b * f - c * e) * invDet,
-    (f * g - d * i) * invDet, (a * i - c * g) * invDet, (c * d - a * f) * invDet,
-    (d * h - e * g) * invDet, (b * g - a * h) * invDet, (a * e - b * d) * invDet,
-  ];
-}
-
-((double, double, double), (double, double, double)) _faceUvBasis((double, double, double) n) {
-  final (nx, ny, nz) = n;
-  final cx = -ny, cy = nx;
-  final clen = sqrt(cx * cx + cy * cy);
-  if (clen < 1e-9) {
-    return ((1.0, 0.0, 0.0), (0.0, nz >= 0 ? 1.0 : -1.0, 0.0));
-  }
-  final xr = (cx / clen, cy / clen, 0.0);
-  final yr = (ny * xr.$3 - nz * xr.$2, nz * xr.$1 - nx * xr.$3, nx * xr.$2 - ny * xr.$1);
-  return (xr, yr);
-}
-
-(double, double) _computeFaceUv(
-  (double, double, double) p,
-  (double, double, double) xr,
-  (double, double, double) yr,
-  List<double>? uvTransform,
-  double tileW,
-  double tileH,
-) {
-  final px = p.$1 * xr.$1 + p.$2 * xr.$2 + p.$3 * xr.$3;
-  final py = p.$1 * yr.$1 + p.$2 * yr.$2 + p.$3 * yr.$3;
-  if (uvTransform == null) {
-    return (px / tileW, py / tileH);
-  }
-  final inv = _invert3x3(uvTransform);
-  final u = px * inv[0] + py * inv[3] + inv[6];
-  final v = px * inv[1] + py * inv[4] + inv[7];
-  var q = px * inv[2] + py * inv[5] + inv[8];
-  if (q.abs() < 1e-12) q = 1.0;
-  return (u / q / tileW, v / q / tileH);
 }
 
 /// Same reconstruction [SceneBuilder] uses internally (see scene.dart) -

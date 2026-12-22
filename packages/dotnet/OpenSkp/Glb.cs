@@ -147,8 +147,21 @@ namespace OpenSkp
         /// textures can multiply the file size, and the geometry alone is
         /// what most callers are after.</summary>
         public bool Textures { get; set; }
+
+        /// <summary>Optional log callback receiving warnings (for example, when
+        /// a non-PNG/JPEG texture kept via <see cref="SkpParseOptions.OriginalTextures"/>
+        /// is omitted from the GLB).</summary>
+        public Action<SkpLogLevel, string>? OnLog { get; set; }
+
+        /// <summary>Optional synchronous image codec used to decode and re-encode
+        /// colorized JPEG textures at quality 95 when <see cref="Textures"/> is <c>true</c>.
+        /// Colorized PNG textures are always baked natively without a codec; without
+        /// <see cref="ImageCodec"/>, colorized JPEG textures keep their source bytes
+        /// (with EXIF <c>APP1</c> stripped) and tinted material factor with one warning.</summary>
+        public ISkpImageCodec? ImageCodec { get; set; }
     }
 
+    /// <summary>Serializes baked world-space <see cref="Scene"/> meshes to binary glTF 2.0 (<c>.glb</c>).</summary>
     public static class GlbExport
     {
         // glTF's chunk-length fields are uint32 - a GLB file's total size
@@ -162,16 +175,12 @@ namespace OpenSkp
             if (scene == null) throw new ArgumentNullException(nameof(scene));
             var prims = scene.GlbPrimitives ?? new List<GlbPrimitive>();
             var rawMaterials = scene.GltfMaterials ?? new List<object>();
-            bool embedTextures = options?.Textures == true;
-            var sceneTextures = embedTextures ? (scene.Textures ?? new List<SceneTexture>()) : new List<SceneTexture>();
-
-            // Materials always reference textures by index (Scene.Build sets
-            // that up unconditionally); embedding the actual image bytes is
-            // the opt-in part. When not embedding, strip the reference so a
-            // strict glTF reader never sees a baseColorTexture pointing at a
-            // textures[] array that was never written - a copy, so the
-            // Scene the caller owns is never mutated.
-            var materials = embedTextures ? rawMaterials : StripTextureRefs(rawMaterials);
+            var (sceneTextures, materials) = GlbTextures.ResolveGltfTextures(
+                scene.Textures ?? new List<SceneTexture>(),
+                rawMaterials,
+                options?.Textures == true,
+                options?.OnLog,
+                options?.ImageCodec);
 
             ValidateScene(prims, materials);
 
@@ -214,7 +223,7 @@ namespace OpenSkp
                 byteOffset += prim.Normals.Length * 4;
 
                 var uvByteOffset = byteOffset;
-                Buffer.BlockCopy(prim.Uvs, 0, binaryBuffer, byteOffset, prim.Uvs.Length * 4);
+                Buffer.BlockCopy(GlbUv.Flip(prim.Uvs), 0, binaryBuffer, byteOffset, prim.Uvs.Length * 4);
                 byteOffset += prim.Uvs.Length * 4;
 
                 var indByteOffset = byteOffset;
@@ -353,9 +362,39 @@ namespace OpenSkp
             }
 
             var gltfMeshes = new List<object>();
+            var gltfNodes = new List<object>();
+            var rootNodeIndices = new List<object>();
             if (gltfPrimitives.Count > 0)
             {
-                gltfMeshes.Add(new Dictionary<string, object> { ["primitives"] = gltfPrimitives });
+                // Group primitives by their per-mesh origin (preserving encounter order).
+                // When every primitive sits near the world origin ((0, 0, 0)), this emits
+                // the exact single mesh + single untranslated node as before so near-origin
+                // GLB output stays byte-identical (openskp#834).
+                var groupIdxByOrigin = new Dictionary<(double X, double Y, double Z), int>();
+                var groups = new List<((double X, double Y, double Z) Origin, List<object> Primitives)>();
+                for (var i = 0; i < gltfPrimitives.Count; i++)
+                {
+                    var orig = prims[i].Origin;
+                    if (!groupIdxByOrigin.TryGetValue(orig, out var gIdx))
+                    {
+                        gIdx = groups.Count;
+                        groupIdxByOrigin[orig] = gIdx;
+                        groups.Add((orig, new List<object>()));
+                    }
+                    groups[gIdx].Primitives.Add(gltfPrimitives[i]);
+                }
+                for (var g = 0; g < groups.Count; g++)
+                {
+                    var (orig, groupPrims) = groups[g];
+                    gltfMeshes.Add(new Dictionary<string, object> { ["primitives"] = groupPrims });
+                    var node = new Dictionary<string, object> { ["mesh"] = g };
+                    if (orig.X != 0.0 || orig.Y != 0.0 || orig.Z != 0.0)
+                    {
+                        node["translation"] = new object[] { orig.X, orig.Y, orig.Z };
+                    }
+                    gltfNodes.Add(node);
+                    rootNodeIndices.Add(g);
+                }
             }
 
             var gltfJson = new Dictionary<string, object>
@@ -364,9 +403,9 @@ namespace OpenSkp
                 ["scene"] = 0,
                 ["scenes"] = new object[]
                 {
-                    new Dictionary<string, object> { ["nodes"] = gltfMeshes.Count > 0 ? new object[] { 0 } : Array.Empty<object>() },
+                    new Dictionary<string, object> { ["nodes"] = rootNodeIndices },
                 },
-                ["nodes"] = gltfMeshes.Count > 0 ? new object[] { new Dictionary<string, object> { ["mesh"] = 0 } } : Array.Empty<object>(),
+                ["nodes"] = gltfNodes,
                 ["meshes"] = gltfMeshes,
                 ["materials"] = materials,
                 ["buffers"] = new object[] { new Dictionary<string, object> { ["byteLength"] = totalBinaryLength } },
@@ -384,54 +423,6 @@ namespace OpenSkp
             }
 
             return CreateGlb(gltfJson, binaryBuffer);
-        }
-
-        /// <summary>Materials with every baseColorTexture reference removed -
-        /// a copy, never mutating the input. Used when not embedding images,
-        /// so a strict glTF reader never sees a reference into a textures[]
-        /// array that was never written.
-        ///
-        /// Only Dictionary-shaped materials (what SceneBuilder.Build
-        /// produces) are inspected; anything else - e.g. the anonymous
-        /// types a hand-built Scene can still use, since GltfMaterials is
-        /// publicly just List&lt;object&gt; - passes through unchanged.
-        /// Stripping is a courtesy for the auto-generated shape, not a
-        /// contract on every possible material representation.</summary>
-        private static List<object> StripTextureRefs(List<object> materials)
-        {
-            var needsCopy = false;
-            foreach (var m in materials)
-            {
-                if (m is IDictionary<string, object> dict &&
-                    dict.TryGetValue("pbrMetallicRoughness", out var pbrObj) &&
-                    pbrObj is IDictionary<string, object> pbr &&
-                    pbr.ContainsKey("baseColorTexture"))
-                {
-                    needsCopy = true;
-                    break;
-                }
-            }
-            if (!needsCopy) return materials;
-
-            var result = new List<object>(materials.Count);
-            foreach (var m in materials)
-            {
-                if (m is IDictionary<string, object> dict &&
-                    dict.TryGetValue("pbrMetallicRoughness", out var pbrObj) &&
-                    pbrObj is IDictionary<string, object> pbr &&
-                    pbr.ContainsKey("baseColorTexture"))
-                {
-                    var newPbr = new Dictionary<string, object>(pbr);
-                    newPbr.Remove("baseColorTexture");
-                    var newMat = new Dictionary<string, object>(dict) { ["pbrMetallicRoughness"] = newPbr };
-                    result.Add(newMat);
-                }
-                else
-                {
-                    result.Add(m);
-                }
-            }
-            return result;
         }
 
         /// <summary>Serializes a baked Scene to GLB and writes it to

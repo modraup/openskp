@@ -1,16 +1,32 @@
 import { foldScale, multiplyMatrices } from './transforms';
-import { extractDynamicProperties, extractAttributeDictionaries, isGenericDefinitionName, findNameOverride, stringifyVffAttrValue, VffAttrValue } from './geometry';
+import { extractAttributeDictionaries, isGenericDefinitionName, findNameOverride, stringifyVffAttrValue, summarizeFaceLayers, FaceLayerSummary, VffAttrValue } from './geometry';
 import { ParseOptions, PROGRESS_INTERVAL, emitLog, emitProgress } from './observability';
 import { SkpParseError } from './errors';
-import { buildLocalFaceGroups } from './face-groups';
+import {
+  buildLocalFaceGroups,
+  createByteContentKeyer,
+  createTextureIndexFor,
+  unpaintedStyleColors,
+} from './face-groups';
+import { bakeSceneTextures } from './glb-textures';
+import {
+  CurveArc,
+  PreparedDefCurves,
+  INCHES_TO_M,
+  prepareDefinitionCurves,
+  round6,
+  solveRunArc,
+} from './curves';
 import {
   Material,
-  Texture,
+  Page,
   SceneTexture,
   SceneOptions,
   SceneBounds,
   ParsedRawData,
-  sniffImageMime,
+  MESH_ORIGIN_THRESHOLD_M,
+  roundHalfEven,
+  buildPagesFromRaw,
   resolveMaterialFromMaps,
 } from './model';
 
@@ -28,7 +44,8 @@ import {
  * SketchUp-space (inches, Z-up) values are never exposed on this type.
  */
 export interface LocalPrimitive {
-  /** Flat [x, y, z, ...] positions in DEFINITION-LOCAL space, metres, Y-up. */
+  /** Flat [x, y, z, ...] positions in DEFINITION-LOCAL space, metres, Y-up, relative to
+   * the owning {@link InstancedMeshResource.origin} (already folded into placing nodes' matrices). */
   positions: Float32Array;
   /** Flat [x, y, z, ...] local-space vertex normals, matching `positions` 1:1.
    *
@@ -44,8 +61,13 @@ export interface LocalPrimitive {
   uvs: Float32Array;
   /** Triangle vertex indices (3 per triangle). */
   indices: Uint32Array;
+  /** Triangle offsets for separately emitted back sides. */
+  backTriangles?: Uint32Array;
   /** Index into {@link InstancedScene.gltfMaterials}. */
   materialIndex: number;
+  /** `true` for the back copies of faces with no paint on either side; see
+   * {@link GlbPrimitive.unpaintedBack}. */
+  unpaintedBack?: boolean;
 }
 
 /**
@@ -74,6 +96,33 @@ export interface InstancedMeshResource {
   /** One entry per resolved material within the definition, mirroring the
    * baked path's per-(definition, colour) primitive split. */
   primitives: LocalPrimitive[];
+  /** Metres, Y-up, float64: the offset this resource's stored positions are
+   * relative to. Nodes placing it carry the same value in
+   * {@link InstancedNode.meshOrigin}, and their matrix already includes it
+   * (openskp#834). */
+  origin?: [number, number, number];
+}
+
+/** One loose-edge run in definition-local space (metres, glTF Y-up). */
+export interface LocalCurve {
+  pointsM: [number, number, number][];
+  closed: boolean;
+  layer: string;
+  arc: CurveArc | null;
+}
+
+/** A definition's loose edges, ready to be referenced by any number of
+ * {@link InstancedNode}s - the loose-edge counterpart of
+ * {@link InstancedMeshResource}. */
+export interface InstancedCurveResource {
+  id: string;
+  definitionId: number | string;
+  definitionName: string;
+  curves: LocalCurve[];
+  /** Metres, Y-up, float64: the offset the points (and arc points) are
+   * relative to. Always the origin of the same definition's mesh resource,
+   * because both are placed by one node matrix, which includes it. */
+  origin?: [number, number, number];
 }
 
 /**
@@ -132,9 +181,21 @@ export interface InstancedNode {
    * see openskp#290's rationale in fragments.ts for why a duplicated real
    * GUID needs the same synthetic-fallback treatment as a missing one. */
   guid: string;
+  /** Whether the instance itself is hidden (SketchUp's "Hide" on this
+   * placement, not a layer/tag visibility toggle) - the same flag the baked
+   * path's `Instance.hidden` reports. `false` for the root. Absent on a
+   * scene read back with `fromFragments`, whose format carries no
+   * per-instance visibility. */
+  hidden?: boolean;
   /** The mesh resource this node renders, or undefined for a node that
    * only groups children. */
   meshResourceId?: string;
+  /** The loose-edge curve resource this node places, or undefined when its
+   * definition has no loose edges. */
+  curveResourceId?: string;
+  /** Metres, Y-up: the per-mesh origin the referenced resource's positions
+   * are relative to. Zero for a resource near its definition origin. */
+  meshOrigin?: [number, number, number];
   children: InstancedNode[];
 }
 
@@ -168,8 +229,15 @@ export interface InstancedScene {
   /** Every distinct (definition, rendering-context) mesh actually placed,
    * in deterministic first-encounter order. */
   meshResources: InstancedMeshResource[];
+  /** Loose-edge resources, one per (definition, effective layer). Always
+   * populated by {@link buildInstancedScene} (empty for a model whose geometry
+   * is all face-bounded or when `includeCurveSets` is `false`); optional so
+   * hand-constructed scene literals and `fromFragments` scenes do not need to
+   * supply it. */
+  curveResources?: InstancedCurveResource[];
   /** glTF PBR materials referenced by {@link LocalPrimitive.materialIndex}.
-   * Same shape and construction as {@link SkpScene.gltfMaterials}. */
+   * Same shape and construction as {@link SkpScene.gltfMaterials}, so
+   * `baseColorFactor` is sRGB (SketchUp colour / 255), not linear. */
   gltfMaterials: unknown[];
   /** Distinct texture images, deduplicated by source bytes - same as
    * {@link SkpScene.textures}. */
@@ -186,6 +254,19 @@ export interface InstancedScene {
    * a scene read back with `fromFragments`, whose format carries no layer
    * colours. */
   layerColors?: Record<string, [number, number, number]>;
+  /** Number of top-level entities dropped when a classic (pre-2021) root
+   * entity walk stopped early (`0` for complete classic files, VFF files, and
+   * scenes read back from `.frag`). Always populated by
+   * {@link buildInstancedScene} and `fromFragments`; optional so
+   * hand-constructed scene literals for exporters do not need to supply it. */
+  unreadRootEntities?: number;
+  /** Saved scenes (SketchUp's "Scenes" tabs), identical to {@link SkpModel.pages}.
+   * Camera `eye`, `target`, `up` and `orthoHeight` stay in SketchUp's native
+   * Z-up frame and inches (unlike `meshResources` and `matrix`, which are Y-up
+   * metres). Always populated by {@link buildInstancedScene} (`[]` on scenes
+   * read back from `.frag`); optional so hand-constructed scene literals for
+   * exporters do not need to supply it. */
+  pages?: Page[];
 }
 
 /**
@@ -212,23 +293,12 @@ export function buildInstancedSceneFromParsed(
     return { r: c[0], g: c[1], b: c[2] };
   };
 
-  // Textures deduplicated by bytes, exactly as the baked path does.
-  const textures: SceneTexture[] = [];
-  const textureIndexByKey = new Map<string, number>();
+  const styleColors = unpaintedStyleColors(parsed.faceColors, options?.unpaintedFaces);
 
-  function textureIndexFor(tex: Texture | null | undefined): number | null {
-    if (!tex || !tex.data || tex.data.length === 0) return null;
-    const mimeType = sniffImageMime(tex.data);
-    if (mimeType === null) return null; // a format glTF cannot carry
-    const head = Array.from(tex.data.subarray(0, 16)).join(',');
-    const key = `${tex.data.length}:${head}`;
-    const hit = textureIndexByKey.get(key);
-    if (hit !== undefined) return hit;
-    const idx = textures.length;
-    textures.push({ data: tex.data, mimeType, filename: tex.filename });
-    textureIndexByKey.set(key, idx);
-    return idx;
-  }
+  // Textures deduplicated by full content, matching model.ts.
+  const textures: SceneTexture[] = [];
+  const textureIndexFor = createTextureIndexFor(textures, options);
+  const byteContentKey = createByteContentKeyer();
 
   const colorToMaterialIndex = new Map<string, number>();
   const gltfMaterials: any[] = [];
@@ -237,9 +307,17 @@ export function buildInstancedSceneFromParsed(
     color: { r: number; g: number; b: number },
     doubleSided: boolean,
     textureIndex: number | null,
-    transparency: number = 1.0
+    transparency: number = 1.0,
+    colorized: boolean = false,
+    colorizeType: number = 0,
+    materialName?: string,
+    avgRgb?: [number, number, number] | null
   ) {
-    const key = `${color.r},${color.g},${color.b},${doubleSided},${textureIndex ?? -1},${transparency}`;
+    const effectiveColorized = colorized && textureIndex !== null;
+    const effectiveColorizeType = effectiveColorized ? colorizeType : 0;
+    const effectiveAvg = effectiveColorized && avgRgb ? avgRgb : null;
+    const avgKey = effectiveAvg ? `${effectiveAvg[0]},${effectiveAvg[1]},${effectiveAvg[2]}` : '';
+    const key = `${color.r},${color.g},${color.b},${doubleSided},${textureIndex ?? -1},${transparency},${effectiveColorized ? 1 : 0},${effectiveColorizeType},${avgKey}\0${materialName ?? ''}`;
     if (colorToMaterialIndex.has(key)) {
       return colorToMaterialIndex.get(key)!;
     }
@@ -253,6 +331,17 @@ export function buildInstancedSceneFromParsed(
       pbr.baseColorTexture = { index: textureIndex };
     }
     const material: any = { pbrMetallicRoughness: pbr };
+    if (materialName) material.name = materialName;
+    if (effectiveColorized) {
+      const skpExtras: Record<string, unknown> = {
+        colorized: true,
+        colorize_type: effectiveColorizeType,
+      };
+      if (effectiveAvg) {
+        skpExtras.avg_color = [effectiveAvg[0], effectiveAvg[1], effectiveAvg[2]];
+      }
+      material.extras = { sketchup: skpExtras };
+    }
     if (doubleSided) material.doubleSided = true;
     // See model.ts's getMaterialIndex for why: BLEND for genuinely
     // translucent materials, MASK (safe no-op on an opaque-alpha texture)
@@ -269,6 +358,12 @@ export function buildInstancedSceneFromParsed(
 
   const meshResources: InstancedMeshResource[] = [];
   const resourceIdByKey = new Map<string, string>();
+  const curveResources: InstancedCurveResource[] = [];
+  const curveResourceIdByKey = new Map<string, string | undefined>();
+  const preparedCurvesCache = new Map<number | string, PreparedDefCurves>();
+  const includeCurveSets = options?.includeCurveSets !== false;
+  const respectEdgeVis = options?.respectEdgeVisibility === true;
+  const includeHidden = options?.includeHidden === true;
 
   /**
    * Identity of a mesh resource. Caching on the definition id ALONE would
@@ -290,23 +385,138 @@ export function buildInstancedSceneFromParsed(
    * separate key component - the same (definition, material, layer) always
    * produces byte-identical buffers.
    */
+  const resolveFaceTagColor = (layerId: number | null | undefined) => {
+    const fname = layerId ? (layerIdToName.get(layerId) ?? '') : '';
+    return fname && fname !== 'Layer0' ? getLayerColor(fname) : null;
+  };
+
   function resourceVariantKey(
     defId: number | string,
     inheritedMaterial: Material | undefined,
-    layer: string
+    layer: string,
+    summary: FaceLayerSummary
   ): string {
     const tex = inheritedMaterial?.texture;
-    const texKey = tex && tex.data && tex.data.length > 0
-      ? `${tex.data.length}:${Array.from(tex.data.subarray(0, 16)).join(',')}:${tex.width}x${tex.height}`
-      : '-';
+    const tileW = tex && tex.width > 1e-9 ? tex.width : 1;
+    const tileH = tex && tex.height > 1e-9 ? tex.height : 1;
+    const texDataKey = tex && tex.data && tex.data.length > 0 ? String(byteContentKey(tex.data)) : '-';
+    const rawAvg = tex?.avgColor;
+    const avgPart = rawAvg && rawAvg.length >= 3 ? `${rawAvg[0]},${rawAvg[1]},${rawAvg[2]}` : '-';
+    const texKey = tex ? `${texDataKey}:${tileW}x${tileH}:${avgPart}` : '-';
+    const matOpacity = inheritedMaterial
+      ? ((inheritedMaterial.color.a ?? 255) / 255) * (inheritedMaterial.transparency ?? 1.0)
+      : 1;
     const matKey = inheritedMaterial
-      ? `${inheritedMaterial.name}|${inheritedMaterial.color.r},${inheritedMaterial.color.g},${inheritedMaterial.color.b}|${texKey}`
+      ? `${inheritedMaterial.name}|${inheritedMaterial.color.r},${inheritedMaterial.color.g},${inheritedMaterial.color.b}|${matOpacity}|${inheritedMaterial.colorized ? 1 : 0}:${inheritedMaterial.colorizeType}|${texKey}`
       : '-';
-    // The layer only matters through its fallback colour, so key on that
-    // rather than the name: two layers that happen to share a colour
-    // legitimately share geometry.
-    const lc = getLayerColor(layer);
-    return `${String(defId)}|${matKey}|${lc.r},${lc.g},${lc.b}`;
+    if (!inheritedMaterial && !styleColors && !summary.hasUntaggedFace && summary.uniformLayer === null) {
+      return `${String(defId)}|${matKey}|tags`;
+    }
+    const colorLayer = summary.uniformLayer ?? layer;
+    const fallbackColor = inheritedMaterial
+      ? inheritedMaterial.color
+      : styleColors
+        ? styleColors[0]
+        : getLayerColor(colorLayer);
+    const fallbackBackColor = inheritedMaterial
+      ? inheritedMaterial.color
+      : styleColors
+        ? styleColors[1]
+        : getLayerColor(colorLayer);
+    const backPart =
+      fallbackBackColor.r !== fallbackColor.r ||
+      fallbackBackColor.g !== fallbackColor.g ||
+      fallbackBackColor.b !== fallbackColor.b
+        ? `/${fallbackBackColor.r},${fallbackBackColor.g},${fallbackBackColor.b}`
+        : '';
+    return `${String(defId)}|${matKey}|${fallbackColor.r},${fallbackColor.g},${fallbackColor.b}${backPart}`;
+  }
+
+  const faceLayerCache = new Map<number | string, FaceLayerSummary>();
+  function getFaceLayerSummary(defId: number | string): FaceLayerSummary {
+    let hit = faceLayerCache.get(defId);
+    if (hit !== undefined) return hit;
+    const d = defsDict.get(defId);
+    hit = d ? summarizeFaceLayers(d.builder, layerIdToName) : { uniformLayer: null, hasUntaggedFace: false };
+    faceLayerCache.set(defId, hit);
+    return hit;
+  }
+
+  /** `meshOrigin` is the origin of the definition's mesh resource. It depends
+   * only on the definition, so it isn't part of the cache key. */
+  function curveResourceFor(
+    defId: number | string,
+    layer: string,
+    meshOrigin: [number, number, number]
+  ): string | undefined {
+    if (!includeCurveSets) return undefined;
+    const d = defsDict.get(defId);
+    if (!d) return undefined;
+
+    const effectiveLayer =
+      layer === 'Layer0' ? (getFaceLayerSummary(defId).uniformLayer ?? layer) : layer;
+    const key = `${String(defId)}|${effectiveLayer}`;
+    if (curveResourceIdByKey.has(key)) return curveResourceIdByKey.get(key);
+
+    let prepared = preparedCurvesCache.get(defId);
+    if (prepared === undefined) {
+      prepared = prepareDefinitionCurves(d.builder, layerIdToName, respectEdgeVis, includeHidden);
+      preparedCurvesCache.set(defId, prepared);
+    }
+    if (prepared.runs.length === 0) {
+      curveResourceIdByKey.set(key, undefined);
+      return undefined;
+    }
+
+    const relative = (points: [number, number, number][]): [number, number, number][] =>
+      points.map((p) => [
+        round6(p[0] - meshOrigin[0]),
+        round6(p[1] - meshOrigin[1]),
+        round6(p[2] - meshOrigin[2]),
+      ]);
+    const shifted = hasOrigin(meshOrigin);
+    const curves: LocalCurve[] = [];
+    for (const run of prepared.runs) {
+      const pts: [number, number, number][] = new Array(run.localVerts.length);
+      for (let i = 0; i < run.localVerts.length; i++) {
+        const v = run.localVerts[i];
+        pts[i] = [
+          round6(v[0] * INCHES_TO_M),
+          round6(v[2] * INCHES_TO_M),
+          round6(-v[1] * INCHES_TO_M),
+        ];
+      }
+      const runLayer = run.explicitLayer ?? effectiveLayer;
+      const arc = solveRunArc(
+        d.builder,
+        run.edgeIds,
+        null,
+        pts,
+        run.closed,
+        prepared.curveEdgeCounts
+      );
+      curves.push({
+        pointsM: shifted ? relative(pts) : pts,
+        closed: run.closed,
+        layer: runLayer,
+        arc: shifted && arc ? { ...arc, points: relative(arc.points) } : arc,
+      });
+    }
+    if (curves.length === 0) {
+      curveResourceIdByKey.set(key, undefined);
+      return undefined;
+    }
+
+    const id = `curve_${curveResources.length}`;
+    curveResources.push({
+      id,
+      definitionId: defId,
+      definitionName: d.name || '',
+      curves,
+      origin: meshOrigin,
+    });
+    curveResourceIdByKey.set(key, id);
+    return id;
   }
 
   /** Build (or reuse) the local-space mesh resource for a definition
@@ -320,23 +530,67 @@ export function buildInstancedSceneFromParsed(
     const d = defsDict.get(defId);
     if (!d || d.builder.faces.size === 0) return undefined;
 
-    const key = resourceVariantKey(defId, inheritedMaterial, layer);
+    const summary = getFaceLayerSummary(defId);
+    const colorLayer =
+      !inheritedMaterial && !styleColors
+        ? (summary.uniformLayer ?? layer)
+        : layer;
+    const key = resourceVariantKey(defId, inheritedMaterial, layer, summary);
     const hit = resourceIdByKey.get(key);
     if (hit !== undefined) return hit;
 
+    const [fallbackColor, fallbackBackColor] = styleColors ?? [
+      getLayerColor(colorLayer),
+      getLayerColor(colorLayer),
+    ];
     const faceGroups = buildLocalFaceGroups(d.builder, {
       resolveMaterial: (matId) =>
         resolveMaterialFromMaps(matId, materialIdToName, materialsMap, materialsByFolder),
       textureIndexFor,
       inheritedMaterial,
-      fallbackLayerColor: getLayerColor(layer),
+      fallbackLayerColor: fallbackColor,
+      fallbackBackColor,
+      faceTagColor: !inheritedMaterial && !styleColors ? resolveFaceTagColor : undefined,
       definitionId: defId,
-      respectVisibility: options?.respectEdgeVisibility,
+      includeHidden: options?.includeHidden === true,
       frontSideOnly: options?.frontSideOnly,
     });
 
     const primitives: LocalPrimitive[] = [];
     const scale = 0.0254;
+
+    // A definition's own geometry can sit far from its own origin, where
+    // float32 positions lose millimetres. Compute one float64 per-resource
+    // origin from all local vertices in the definition (openskp#834).
+    let loX = Infinity, loY = Infinity, loZ = Infinity;
+    let hiX = -Infinity, hiY = -Infinity, hiZ = -Infinity;
+    let seenVert = false;
+    for (const group of faceGroups.values()) {
+      if (group.localFaces.length === 0) continue;
+      for (let i = 0; i < group.localVerts.length; i++) {
+        seenVert = true;
+        const v = group.localVerts[i];
+        const x = v[0] * scale;
+        const y = v[2] * scale;
+        const z = -v[1] * scale;
+        if (x < loX) loX = x;
+        if (x > hiX) hiX = x;
+        if (y < loY) loY = y;
+        if (y > hiY) hiY = y;
+        if (z < loZ) loZ = z;
+        if (z > hiZ) hiZ = z;
+      }
+    }
+    let resourceOrigin: [number, number, number] = [0, 0, 0];
+    if (seenVert) {
+      const cx = (loX + hiX) / 2.0;
+      const cy = (loY + hiY) / 2.0;
+      const cz = (loZ + hiZ) / 2.0;
+      if (Math.max(Math.abs(cx), Math.abs(cy), Math.abs(cz)) > MESH_ORIGIN_THRESHOLD_M) {
+        resourceOrigin = [roundHalfEven(cx), roundHalfEven(cy), roundHalfEven(cz)];
+      }
+    }
+    const [rox, roy, roz] = resourceOrigin;
 
     for (const group of faceGroups.values()) {
       if (group.localFaces.length === 0) continue;
@@ -349,10 +603,10 @@ export function buildInstancedSceneFromParsed(
         const v = group.localVerts[i];
         // Local space, so no instance matrix is applied - only the
         // inches->metres scale and SketchUp Z-up -> glTF Y-up axis swap,
-        // which are the same fixed conventions the baked path applies.
-        positions[i * 3] = v[0] * scale;
-        positions[i * 3 + 1] = v[2] * scale;
-        positions[i * 3 + 2] = -v[1] * scale;
+        // minus the float64 per-resource origin.
+        positions[i * 3] = v[0] * scale - rox;
+        positions[i * 3 + 1] = v[2] * scale - roy;
+        positions[i * 3 + 2] = -v[1] * scale - roz;
 
         uvs[i * 2] = group.localUvs[i][0];
         uvs[i * 2 + 1] = group.localUvs[i][1];
@@ -382,7 +636,18 @@ export function buildInstancedSceneFromParsed(
         normals,
         uvs,
         indices,
-        materialIndex: getMaterialIndex(group.color, group.doubleSided, group.textureIndex, group.transparency),
+        backTriangles: new Uint32Array(group.backTriangles),
+        materialIndex: getMaterialIndex(
+          group.color,
+          group.doubleSided,
+          group.textureIndex,
+          group.transparency,
+          group.colorized,
+          group.colorizeType,
+          group.materialName,
+          group.avgRgb
+        ),
+        unpaintedBack: group.unpaintedBack,
       });
     }
 
@@ -395,7 +660,9 @@ export function buildInstancedSceneFromParsed(
       definitionName: d.name || '',
       variantKey: key,
       primitives,
+      origin: resourceOrigin,
     });
+    resourceOriginById.set(id, resourceOrigin);
     resourceIdByKey.set(key, id);
     return id;
   }
@@ -441,6 +708,29 @@ export function buildInstancedSceneFromParsed(
   }
 
   const IDENTITY_GLTF = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  const resourceOriginById = new Map<string, [number, number, number]>();
+
+  const mul4 = (a: number[], b: number[]): number[] => {
+    const out = new Array(16).fill(0);
+    for (let col = 0; col < 4; col++) {
+      for (let row = 0; row < 4; row++) {
+        let acc = 0;
+        for (let k = 0; k < 4; k++) acc += a[k * 4 + row] * b[col * 4 + k];
+        out[col * 4 + row] = acc;
+      }
+    }
+    return out;
+  };
+
+  const translation4 = (t: [number, number, number]): number[] => [
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
+    t[0], t[1], t[2], 1,
+  ];
+
+  const hasOrigin = (o: [number, number, number]): boolean =>
+    o[0] !== 0 || o[1] !== 0 || o[2] !== 0;
 
   /**
    * Walk a definition's placed instances, emitting one node each.
@@ -476,8 +766,8 @@ export function buildInstancedSceneFromParsed(
 
       if (inst.materialId !== null && inst.materialId !== undefined) {
         const matName = materialIdToName.get(inst.materialId);
-        if (matName) {
-          const mat = materialsMap.get(matName) || materialsByFolder.get(matName);
+        if (matName !== undefined) {
+          const mat = materialsMap.get(matName) ?? materialsByFolder.get(matName);
           if (mat) {
             instMaterial = mat;
           }
@@ -487,12 +777,20 @@ export function buildInstancedSceneFromParsed(
       // D007/DC05 TLV walk (VFF only); a no-op for legacy instances, whose
       // precomputed `properties` seeded above survives unchanged.
       const d007 = inst.children.find((c) => c.tag === 'D007');
-      let attributeDicts: Record<string, Record<string, VffAttrValue>> | null = null;
+      let attributeDicts: Record<string, Record<string, VffAttrValue>> | null = inst.attributeDicts ?? null;
       if (d007) {
         try {
-          properties = extractDynamicProperties(d007, options);
           attributeDicts = extractAttributeDictionaries(d007, options);
+          const dynamic = attributeDicts['dynamic_attributes'];
+          properties = {};
+          if (dynamic) {
+            for (const key of Object.keys(dynamic)) {
+              properties[key] = stringifyVffAttrValue(dynamic[key]);
+            }
+          }
         } catch (e) {
+          properties = {};
+          attributeDicts = null;
           emitLog(
             options, 'debug',
             `Failed to extract dynamic properties for instance ${inst.name ?? ''} (refIdx=${refIdx}): ${(e as Error).message}`
@@ -554,13 +852,36 @@ export function buildInstancedSceneFromParsed(
         }
       }
 
+      const nodeLayer =
+        lName === 'Layer0' && children.length === 0 && defsDict.has(refIdx)
+          ? (getFaceLayerSummary(refIdx).uniformLayer ?? lName)
+          : lName;
+
+      const meshRid = meshResourceFor(refIdx, instMaterial, lName);
+      const meshOrigin: [number, number, number] =
+        (meshRid !== undefined ? resourceOriginById.get(meshRid) : undefined) ?? [0, 0, 0];
+      let nodeMatrix = toGltfMatrix(inst.matrix);
+      if (hasOrigin(meshOrigin)) {
+        // The resource's positions are relative to meshOrigin, so the node
+        // translates by it before its own placement transform. Children
+        // inherit nodeMatrix, so undo that shift on each direct child first
+        // so nested components stay in place (openskp#903).
+        nodeMatrix = mul4(nodeMatrix, translation4(meshOrigin));
+        if (children.length > 0) {
+          const undo = translation4([-meshOrigin[0], -meshOrigin[1], -meshOrigin[2]]);
+          for (const child of children) {
+            child.matrix = mul4(undo, child.matrix);
+          }
+        }
+      }
+
       nodes.push({
         name: displayName,
         nameIsGenerated,
         definitionName: childDefName,
-        layer: lName,
+        layer: nodeLayer,
         ...(ownLayer ? { ownLayer } : {}),
-        matrix: toGltfMatrix(inst.matrix),
+        matrix: nodeMatrix,
         positionMm: [
           Math.round(tx * 100) / 100,
           Math.round(ty * 100) / 100,
@@ -569,7 +890,13 @@ export function buildInstancedSceneFromParsed(
         properties,
         attributeDictionaries,
         guid: inst.refGuid || '',
-        meshResourceId: meshResourceFor(refIdx, instMaterial, lName),
+        hidden: inst.hidden ?? false,
+        meshResourceId: meshRid,
+        ...((): { curveResourceId?: string } => {
+          const cid = curveResourceFor(refIdx, lName, meshOrigin);
+          return cid !== undefined ? { curveResourceId: cid } : {};
+        })(),
+        meshOrigin,
         children,
       });
     }
@@ -584,18 +911,31 @@ export function buildInstancedSceneFromParsed(
   // component/group) is kept, as the baked path keeps it: it becomes the
   // root node's own mesh resource.
   const rootMeshResourceId = meshResourceFor('ROOT', undefined, 'Layer0');
+  const rootMeshOrigin: [number, number, number] =
+    (rootMeshResourceId !== undefined ? resourceOriginById.get(rootMeshResourceId) : undefined) ?? [0, 0, 0];
+  const rootCurveResourceId = curveResourceFor('ROOT', 'Layer0', rootMeshOrigin);
+
+  if (hasOrigin(rootMeshOrigin) && rootChildren.length > 0) {
+    const undo = translation4([-rootMeshOrigin[0], -rootMeshOrigin[1], -rootMeshOrigin[2]]);
+    for (const child of rootChildren) {
+      child.matrix = mul4(undo, child.matrix);
+    }
+  }
 
   const sceneHierarchy: InstancedNode = {
     name: 'ROOT',
     nameIsGenerated: false,
     definitionName: 'ROOT_MODEL',
     layer: 'Layer0',
-    matrix: [...IDENTITY_GLTF],
+    matrix: hasOrigin(rootMeshOrigin) ? translation4(rootMeshOrigin) : [...IDENTITY_GLTF],
     positionMm: [0, 0, 0],
     properties: {},
     attributeDictionaries: {},
     guid: '',
+    hidden: false,
     meshResourceId: rootMeshResourceId,
+    ...(rootCurveResourceId !== undefined ? { curveResourceId: rootCurveResourceId } : {}),
+    meshOrigin: rootMeshOrigin,
     children: rootChildren,
   };
 
@@ -633,18 +973,6 @@ export function buildInstancedSceneFromParsed(
     return box;
   };
 
-  const mul4 = (a: number[], b: number[]) => {
-    const out = new Array(16).fill(0);
-    for (let col = 0; col < 4; col++) {
-      for (let row = 0; row < 4; row++) {
-        let acc = 0;
-        for (let k = 0; k < 4; k++) acc += a[k * 4 + row] * b[col * 4 + k];
-        out[col * 4 + row] = acc;
-      }
-    }
-    return out;
-  };
-
   const accumulate = (node: InstancedNode, parent: number[]) => {
     const world = mul4(parent, node.matrix);
     if (node.meshResourceId !== undefined) {
@@ -679,6 +1007,13 @@ export function buildInstancedSceneFromParsed(
       }
     : null;
 
+  const bakedSceneTextures = bakeSceneTextures(
+    textures,
+    gltfMaterials,
+    options?.onLog,
+    options?.imageCodec
+  );
+
   emitLog(
     options,
     'info',
@@ -686,5 +1021,16 @@ export function buildInstancedSceneFromParsed(
       `${meshResources.length} mesh resources (${((Date.now() - t0) / 1000).toFixed(2)}s)`
   );
 
-  return { sceneHierarchy, meshResources, gltfMaterials, textures, bounds, layerHidden: Object.fromEntries(layerHidden), layerColors: Object.fromEntries(layerColors) };
+  return {
+    sceneHierarchy,
+    meshResources,
+    curveResources,
+    gltfMaterials: bakedSceneTextures.materials,
+    textures: bakedSceneTextures.textures,
+    bounds,
+    layerHidden: Object.fromEntries(layerHidden),
+    layerColors: Object.fromEntries(layerColors),
+    unreadRootEntities: parsed.unreadRootEntities ?? 0,
+    pages: buildPagesFromRaw(parsed),
+  };
 }

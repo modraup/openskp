@@ -1,5 +1,117 @@
 # Changelog
 
+The releases 1.3.0 to 1.6.0 and the details of every release are in the
+[project changelog](https://github.com/iamahsanmehmood/openskp/blob/main/CHANGELOG.md).
+
+## Unreleased
+
+## 1.11.0
+
+- **SketchUp 2021+ files can be written:** `createVff()` and `buildBlankVff()` make them without any
+  file from SketchUp: faces and holes, solid materials, tags, component definitions and instances,
+  nested groups, and extending an existing 2021+ file. Textures, curves, attributes, texts,
+  dimensions, guides, section planes and scenes follow.
+- **Scenes in classic files:** `SkpBuilder.addScene` writes a camera and the layers it hides.
+- **Instanced scenes:** the loose edges of parts drawn more than 100 m from their own origin are
+  where their faces are again. New field: `origin` on `InstancedCurveResource`.
+
+## 1.10.0
+
+- **Files from before 2021 that 1.9.0 could not open, or opened with most of the
+  model missing, read again** (a component list that refers back to a nested
+  component).
+- **Mirrored components face the right way:** `buildScene()` and every export made
+  from it turn their triangles and normals outwards.
+- **Far from the origin, millimetres stay:** meshes more than 100 m away store
+  `positions` relative to `origin`; use `worldPositions` for world coordinates.
+  New fields: `origin` on `GlbPrimitive`, `MeshMetadata` and
+  `InstancedMeshResource`, and `meshOrigin` on `InstancedNode`.
+- **Hidden lines stay hidden:** loose edges hidden in SketchUp are left out of scenes
+  and IFC export, like hidden faces; `ParseOptions(includeHidden: true)` brings them
+  back.
+- 2019 and 2020 files with more than 32,766 objects and tag line styles open.
+- A classic face that carries several texture positions uses the first, as
+  SketchUp does.
+- **Writer:** adding thousands of polylines is many times faster.
+
+## 1.9.0
+
+- **COLLADA and Google Earth export:** `toDae`, `toKmzBytes` and `exportKmz` write `.dae` (COLLADA
+  1.4.1) and `.kmz` files.
+- **More files open:** SketchUp 3, 4 and 5 files with component thumbnails;
+  classic files with images from before 2014 and an overstated definition count;
+  scenes of classic files saved by SketchUp 2025; classic dimensions attached
+  inside components and groups and on edges, faces and guides; the right colour
+  image for 2021+ PBR materials.
+- `Edge.castsShadows`.
+- **Writer:** an RGBA colour with alpha below 255 sets the material's opacity;
+  `create()` throws `SkpWriteError` before writing anything for NaN or infinite
+  coordinates, placements, curve parameters and opacity, and for a curve radius
+  that is not positive.
+- **Changed results:** scenes and exports split vertices at hard edges (a plain
+  box gives 24 vertices instead of 19); the unused fourth colour byte of a
+  classic material is ignored, as SketchUp does, so files from other tools that
+  set it read opaque unless their opacity flag is on; classic dimension end
+  points that were `null` are resolved.
+- Classes that **implement** the model interfaces need the new members.
+
+## 1.8.0
+
+- **No file made by SketchUp is in the package any more.** The empty document
+  `create()` starts from is built in code, and new files open with OpenSKP's
+  own defaults (a plain white style, no geo-location, decimal units). Every new
+  file gets its own random GUID (`setGuid()` for a fixed one).
+- **Models look as they do in SketchUp:** colorized textures are tinted in
+  `Scene`, `InstancedScene` and GLB files; hidden faces, groups and components
+  are left out of scenes and exports; a face textured on both sides keeps each
+  side's own placement; per-face tag colours and `SkpModel.colorByTag` are read;
+  materials keep their SketchUp names in scenes and GLB.
+- **More files open, and more of what is in them:** SketchUp 3 files; scenes of
+  files SketchUp 2018 saved, `Page.selected` and `SkpModel.camera`; the styles
+  of classic files; `materialId` on texts and dimensions; `Layer.lineStyle`;
+  text labels attached to a face or to a vertex inside a component;
+  definition- and model-level attribute dictionaries (also in the JSON
+  export); `InstancedNode.hidden`.
+- **Writer:** `addTextureMaterialBytes` for textures in memory, custom
+  dimension `text`, a tag on polylines, section-plane options. `openExisting()`
+  keeps every attribute dictionary and the settings of SketchUp 3 to 2020
+  files. Three bugs found with SketchUp's own library are fixed.
+- `toIfc(schema: 'IFC2X3')` writes valid files.
+- **Changed results:** files with hidden geometry give fewer triangles;
+  `Scene.textures` hold the tinted image of a colorized texture and the
+  material no longer carries `extras.sketchup.colorized`; differently named
+  materials of the same colour stay separate; `addText()` stores the leader as
+  a vector; strings keep leading and trailing whitespace; `styles` on classic
+  files, `materialId` and `point` on annotations are filled where they were
+  empty.
+- Classes that **implement** the model interfaces need the new members.
+
+## 1.7.0
+
+- **Privacy:** `openExisting()` and the code made by `toDartCode()` no longer
+  write the path of a temporary file, with your user name, into the saved
+  file. `addTextureMaterial` and `addImage` take an optional `filename`.
+- **Colours as in SketchUp:** unpainted faces take the model's front and back
+  face colours (`ParseOptions(unpaintedFaces: 'tag')` for the old ones), GLB
+  files hold linear colours and textures that are no longer darkened, and
+  colorized textures are marked.
+- **More files open:** SketchUp 2019 and 2020 files whose tags carry a line
+  style; scenes of 2015 to 2020 files are no longer lost. Damaged files throw
+  `SkpParseError`.
+- `Edge.layer`, `Face.layer`, `Definition.looseEdgeRuns()`, curve sets and arcs
+  in scenes, saved scenes (`pages`) with the entities they hide and the
+  properties they save, guides inside components, the line of a dimension, tags
+  and visibility of texts and dimensions, several attribute dictionaries per
+  entity, document options in the writer.
+- STL files of painted models can be printed; IFC writes curves, names with any
+  character and the visibility of tags; DXF refuses malformed meshes.
+- **Changed results:** the IFC default scale is millimetres (it was inches),
+  `Definition.guid` and `Instance.guid` are in the order SketchUp shows, tag
+  colours are no longer listed as materials, and scene `properties` of 2021+
+  files hold the dynamic attributes only.
+- Classes that **implement** `Edge`, `Face`, `Definition` or `GeometryHost` need
+  the new members.
+
 ## 1.2.0
 
 - **Groups can now carry attributes.** `addGroup`/`addGroupInstance` gained

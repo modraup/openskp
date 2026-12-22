@@ -4,12 +4,16 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include <openskp/glb.hpp>
+
+#include "face_groups.hpp"
+#include "glb_textures.hpp"
 
 #define TINYGLTF_IMPLEMENTATION
 #define TINYGLTF_NO_STB_IMAGE
@@ -147,6 +151,7 @@ void validate_scene(const Scene& scene) {
     for (const auto value : primitive.positions) check_finite(value, prefix + "position");
     for (const auto value : primitive.normals) check_finite(value, prefix + "normal");
     for (const auto value : primitive.uvs) check_finite(value, prefix + "uv");
+    for (const auto value : primitive.origin) check_finite(value, prefix + "origin");
     for (const auto index : primitive.indices) {
       if (index >= vertex_count) throw std::invalid_argument(prefix + "index is out of range");
     }
@@ -162,8 +167,11 @@ void validate_scene(const Scene& scene) {
   }
 }
 
-gltf::Model make_model(const Scene& scene, bool embed_textures) {
+gltf::Model make_model(const Scene& scene, const GlbOptions& options) {
   validate_scene(scene);
+
+  auto resolved =
+      resolve_gltf_textures(scene.textures, scene.gltf_materials, options.textures, options.log);
 
   gltf::Model model;
   model.asset.version = "2.0";
@@ -172,11 +180,43 @@ gltf::Model make_model(const Scene& scene, bool embed_textures) {
   model.scenes.emplace_back();
   model.scenes[0].name = "OpenSKP Scene";
 
-  for (const auto& source : scene.gltf_materials) {
+  for (std::size_t mat_i = 0; mat_i < scene.gltf_materials.size(); ++mat_i) {
+    const auto& source = scene.gltf_materials[mat_i];
     const auto& source_pbr = source.pbr_metallic_roughness;
+    const auto& resolved_mat = resolved.by_material[mat_i];
     gltf::Material material;
-    material.pbrMetallicRoughness.baseColorFactor.assign(source_pbr.base_color_factor.begin(),
-                                                         source_pbr.base_color_factor.end());
+    material.name = source.name;
+    const std::optional<int> mapped_tex = resolved_mat.gltf_texture_index;
+    if (mapped_tex) {
+      if (source.colorized && !resolved_mat.colorize_baked) {
+        // The unbaked image is multiplied by the material colour, and glTF's
+        // baseColorFactor is linear.
+        material.pbrMetallicRoughness.baseColorFactor = {
+            srgb_to_linear(source_pbr.base_color_factor[0]),
+            srgb_to_linear(source_pbr.base_color_factor[1]),
+            srgb_to_linear(source_pbr.base_color_factor[2]),
+            source_pbr.base_color_factor[3],
+        };
+      } else {
+        material.pbrMetallicRoughness.baseColorFactor = {1.0, 1.0, 1.0,
+                                                         source_pbr.base_color_factor[3]};
+      }
+    } else {
+      material.pbrMetallicRoughness.baseColorFactor = {
+          srgb_to_linear(source_pbr.base_color_factor[0]),
+          srgb_to_linear(source_pbr.base_color_factor[1]),
+          srgb_to_linear(source_pbr.base_color_factor[2]),
+          source_pbr.base_color_factor[3],
+      };
+    }
+    if (source.colorized) {
+      gltf::Value::Object sketchup;
+      sketchup.emplace("colorized", gltf::Value(true));
+      sketchup.emplace("colorize_type", gltf::Value(source.colorize_type));
+      gltf::Value::Object extras;
+      extras.emplace("sketchup", gltf::Value(std::move(sketchup)));
+      material.extras = gltf::Value(std::move(extras));
+    }
     material.pbrMetallicRoughness.metallicFactor = source_pbr.metallic_factor;
     material.pbrMetallicRoughness.roughnessFactor = source_pbr.roughness_factor;
     material.doubleSided = source.double_sided;
@@ -193,16 +233,16 @@ gltf::Model make_model(const Scene& scene, bool embed_textures) {
     // which textures need it.
     if (source_pbr.base_color_factor[3] < 1.0) {
       material.alphaMode = "BLEND";
-    } else if (source_pbr.base_color_texture) {
+    } else if (options.textures ? mapped_tex.has_value()
+                                : source_pbr.base_color_texture.has_value()) {
       material.alphaMode = "MASK";
     }
     // baseColorTexture.index defaults to -1 (unset); TinyGLTF omits the
     // key from the serialized JSON in that case, so leaving it untouched
     // when not embedding is the strip - no separate pass needed, unlike
     // the hand-rolled writers in the other languages.
-    if (embed_textures && source_pbr.base_color_texture) {
-      material.pbrMetallicRoughness.baseColorTexture.index =
-          static_cast<int>(*source_pbr.base_color_texture);
+    if (mapped_tex) {
+      material.pbrMetallicRoughness.baseColorTexture.index = *mapped_tex;
     }
     model.materials.push_back(std::move(material));
   }
@@ -211,8 +251,32 @@ gltf::Model make_model(const Scene& scene, bool embed_textures) {
 
   model.buffers.emplace_back();
   auto& binary = model.buffers[0].data;
-  gltf::Mesh mesh;
-  mesh.name = "OpenSKP Mesh";
+  {
+    std::size_t total_bytes = 0;
+    for (const auto& source : scene.glb_primitives) {
+      total_bytes = (total_bytes + 3) & ~std::size_t{3};
+      total_bytes += source.positions.size() * 4;
+      total_bytes = (total_bytes + 3) & ~std::size_t{3};
+      total_bytes += source.normals.size() * 4;
+      total_bytes = (total_bytes + 3) & ~std::size_t{3};
+      total_bytes += source.uvs.size() * 4;
+      total_bytes = (total_bytes + 3) & ~std::size_t{3};
+      total_bytes += source.indices.size() * 4;
+    }
+    for (const auto& img : resolved.images) {
+      total_bytes = (total_bytes + 3) & ~std::size_t{3};
+      total_bytes += img.data.size();
+    }
+    if (total_bytes <= kGlbLimit) binary.reserve(total_bytes);
+  }
+
+  struct OriginGroup {
+    std::array<double, 3> origin{0.0, 0.0, 0.0};
+    gltf::Mesh mesh;
+  };
+
+  std::vector<OriginGroup> origin_groups;
+  std::map<std::array<double, 3>, std::size_t> group_idx_by_origin;
 
   for (const auto& source : scene.glb_primitives) {
     const auto position_offset = append_values(
@@ -240,8 +304,11 @@ gltf::Model make_model(const Scene& scene, bool embed_textures) {
     const auto normal_accessor = add_accessor(model, normal_view, source.normals.size() / 3,
                                               TINYGLTF_COMPONENT_TYPE_FLOAT, TINYGLTF_TYPE_VEC3);
 
+    // glTF's V runs down the image, SketchUp's up.
+    std::vector<float> uvs = source.uvs;
+    for (std::size_t i = 1; i < uvs.size(); i += 2) uvs[i] = 1.0f - uvs[i];
     const auto uv_offset = append_values(
-        binary, source.uvs, [](ByteBuffer& bytes, float value) { append_f32(bytes, value); });
+        binary, uvs, [](ByteBuffer& bytes, float value) { append_f32(bytes, value); });
     const auto uv_view =
         add_view(model, uv_offset, source.uvs.size() * 4, TINYGLTF_TARGET_ARRAY_BUFFER);
     const auto uv_accessor = add_accessor(model, uv_view, source.uvs.size() / 2,
@@ -263,17 +330,32 @@ gltf::Model make_model(const Scene& scene, bool embed_textures) {
     primitive.indices = index_accessor;
     primitive.material = static_cast<int>(source.material_index);
     primitive.mode = TINYGLTF_MODE_TRIANGLES;
-    mesh.primitives.push_back(std::move(primitive));
+
+    auto it = group_idx_by_origin.find(source.origin);
+    std::size_t g_idx = 0;
+    if (it == group_idx_by_origin.end()) {
+      g_idx = origin_groups.size();
+      group_idx_by_origin.emplace(source.origin, g_idx);
+      OriginGroup grp;
+      grp.origin = source.origin;
+      grp.mesh.name = g_idx == 0 ? "OpenSKP Mesh" : ("OpenSKP Mesh " + std::to_string(g_idx));
+      origin_groups.push_back(std::move(grp));
+    } else {
+      g_idx = it->second;
+    }
+    origin_groups[g_idx].mesh.primitives.push_back(std::move(primitive));
   }
 
-  if (embed_textures && !scene.textures.empty()) {
+  if (!resolved.images.empty()) {
     model.samplers.emplace_back();
     model.samplers[0].wrapS = TINYGLTF_TEXTURE_WRAP_REPEAT;
     model.samplers[0].wrapT = TINYGLTF_TEXTURE_WRAP_REPEAT;
 
-    for (const auto& tex : scene.textures) {
+    for (auto& img : resolved.images) {
+      const std::size_t img_len = img.data.size();
       const auto image_offset = append_values(
-          binary, tex.data, [](ByteBuffer& bytes, std::uint8_t value) { bytes.push_back(value); });
+          binary, img.data, [](ByteBuffer& bytes, std::uint8_t value) { bytes.push_back(value); });
+      ByteBuffer{}.swap(img.data);
 
       // Not add_view(): that helper always sets BufferView::target, but an
       // image bufferView must leave target unset (glTF's target enum only
@@ -282,12 +364,12 @@ gltf::Model make_model(const Scene& scene, bool embed_textures) {
       gltf::BufferView view;
       view.buffer = 0;
       view.byteOffset = image_offset;
-      view.byteLength = tex.data.size();
+      view.byteLength = img_len;
       model.bufferViews.push_back(std::move(view));
       const auto image_view = static_cast<int>(model.bufferViews.size() - 1);
 
       gltf::Image image;
-      image.mimeType = tex.mime_type;
+      image.mimeType = std::move(img.mime_type);
       image.bufferView = image_view;
       model.images.push_back(std::move(image));
 
@@ -298,18 +380,25 @@ gltf::Model make_model(const Scene& scene, bool embed_textures) {
     }
   }
 
-  model.meshes.push_back(std::move(mesh));
-  model.nodes.emplace_back();
-  model.nodes[0].name = "OpenSKP Scene";
-  model.nodes[0].mesh = 0;
-  model.scenes[0].nodes.push_back(0);
+  for (std::size_t g = 0; g < origin_groups.size(); ++g) {
+    model.meshes.push_back(std::move(origin_groups[g].mesh));
+    gltf::Node node;
+    node.name = g == 0 ? "OpenSKP Scene" : ("OpenSKP Scene " + std::to_string(g));
+    node.mesh = static_cast<int>(g);
+    const auto& orig = origin_groups[g].origin;
+    if (orig[0] != 0.0 || orig[1] != 0.0 || orig[2] != 0.0) {
+      node.translation = {orig[0], orig[1], orig[2]};
+    }
+    model.nodes.push_back(std::move(node));
+    model.scenes[0].nodes.push_back(static_cast<int>(g));
+  }
   return model;
 }
 
 }  // namespace
 
 ByteBuffer to_glb(const Scene& scene, const GlbOptions& options) {
-  auto model = make_model(scene, options.textures);
+  auto model = make_model(scene, options);
   std::ostringstream stream(std::ios::binary | std::ios::out);
   try {
     gltf::TinyGLTF writer;
@@ -321,6 +410,7 @@ ByteBuffer to_glb(const Scene& scene, const GlbOptions& options) {
   } catch (const std::exception& error) {
     throw std::runtime_error(std::string("failed to serialize GLB: ") + error.what());
   }
+  model = gltf::Model{};
 
   const auto serialized = stream.str();
   if (serialized.size() > kGlbLimit) {

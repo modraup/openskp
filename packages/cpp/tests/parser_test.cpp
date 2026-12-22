@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <gtest/gtest.h>
 #include <limits>
 #include <set>
@@ -96,7 +97,7 @@ TEST(Parser, ModernUntitled) {
   ASSERT_TRUE(model.units.has_value());
   EXPECT_EQ(*model.units, "Millimeter");
   EXPECT_EQ(model.layers.size(), 14);
-  EXPECT_EQ(model.materials.size(), 15);
+  EXPECT_EQ(model.materials.size(), 1);
   EXPECT_EQ(model.definitions.size(), 46);
 
   // Exact FILE order, not alphabetical/map-keyed - openskp#285 had flagged
@@ -160,15 +161,9 @@ TEST(Parser, ModernUntitled) {
   ASSERT_NE(material_in_list, model.materials.end());
   EXPECT_EQ(joined_material, &*material_in_list);
 
-  const auto layer_material =
-      std::find_if(model.materials.begin(), model.materials.end(),
-                   [](const Material& value) { return value.name == "Layer_Layer0"; });
-  ASSERT_NE(layer_material, model.materials.end());
-  EXPECT_DOUBLE_EQ(layer_material->transparency, 1.0);
-  EXPECT_FALSE(layer_material->id.has_value());
-  EXPECT_FALSE(layer_material->texture.has_value());
-  EXPECT_FALSE(layer_material->colorized);
-  EXPECT_EQ(layer_material->colorize_type, 0);
+  EXPECT_DOUBLE_EQ(material_in_list->transparency, 1.0);
+  EXPECT_FALSE(material_in_list->colorized);
+  EXPECT_EQ(material_in_list->colorize_type, 0);
 
   ASSERT_EQ(model.styles.size(), 2);
   EXPECT_EQ(model.styles[0].name, "[Construction Documentation Style]");
@@ -236,13 +231,13 @@ TEST(Parser, ModernRootOnly) {
   EXPECT_EQ(model.root().name, "ROOT_MODEL");
   ASSERT_EQ(model.layers.size(), 1);
   EXPECT_EQ(model.layers[0].name, "Layer0");
-  ASSERT_EQ(model.materials.size(), 1);
-  EXPECT_EQ(model.materials[0].name, "Layer_Layer0");
+  EXPECT_TRUE(model.materials.empty());
 
   auto scene = file.build_scene();
   EXPECT_EQ(scene.scene_hierarchy.name, "ROOT");
   EXPECT_EQ(scene.scene_hierarchy.definition_name, "ROOT_MODEL");
-  ASSERT_EQ(scene.mesh_index.size(), 1);
+  EXPECT_EQ(scene.surface_primitives().size(), 1u);
+  ASSERT_EQ(scene.mesh_index.size(), 2u);
   EXPECT_EQ(scene.mesh_index.begin()->second.definition_name, "ROOT_MODEL");
 }
 
@@ -260,9 +255,19 @@ TEST(Parser, ModernModelAttributeDictionaries) {
   EXPECT_EQ(model.attribute_dictionaries.at("IfcGUIDs").at("ModelGUID"), "0Fvty1LOz2pP0l6Q3tLacy");
 }
 
-TEST(Parser, LegacyModelAttributeDictionariesAreEmpty) {
+// A classic file's own dictionaries sit in the header region before the
+// material manager (#532); Python and Rust read the same three here.
+TEST(Parser, LegacyModelAttributeDictionariesComeFromTheHeader) {
   const auto model = SkpFile::open(test::fixture("capilla_quiroz_v17.skp")).parse();
-  EXPECT_TRUE(model.attribute_dictionaries.empty());
+  std::vector<std::string> names;
+  for (const auto& [name, entries] : model.attribute_dictionaries) {
+    (void)entries;
+    names.push_back(name);
+  }
+  const std::vector<std::string> expected{"GSU_ContributorsInfo", "GeoReference", "temp"};
+  EXPECT_EQ(names, expected);
+  EXPECT_EQ(model.attribute_dictionaries.at("GeoReference").size(), 7u);
+  EXPECT_EQ(model.root().parsed_dictionaries, model.attribute_dictionaries);
 }
 
 TEST(Parser, ModernInstancesCarryUniqueEntityIds) {
@@ -441,9 +446,10 @@ TEST(Parser, LegacyMatchesReference) {
   EXPECT_EQ(with_uv_projected, 0);
 
   auto scene = file.build_scene();
-  EXPECT_EQ(scene.glb_primitives.size(), 21);
-  EXPECT_EQ(scene.mesh_index.size(), 21);
-  EXPECT_EQ(scene.gltf_materials.size(), 13);
+  EXPECT_EQ(scene.surface_primitives().size(), 21u);
+  EXPECT_EQ(scene.glb_primitives.size(), 22u);
+  EXPECT_EQ(scene.mesh_index.size(), 22u);
+  EXPECT_EQ(scene.gltf_materials.size(), 13u);
   EXPECT_EQ(scene.scene_hierarchy.children.size(), 3);
 
   std::multiset<std::string> placed_definitions;
@@ -466,8 +472,9 @@ TEST(Parser, ModernSceneMatchesReference) {
   EXPECT_EQ(scene.scene_hierarchy.name, "ROOT");
   EXPECT_EQ(scene.scene_hierarchy.definition_name, "ROOT_MODEL");
   EXPECT_FALSE(scene.scene_hierarchy.children.empty());
-  EXPECT_EQ(scene.mesh_index.size(), 43);
-  EXPECT_EQ(scene.glb_primitives.size(), 43);
+  EXPECT_EQ(scene.surface_primitives().size(), 43u);
+  EXPECT_EQ(scene.mesh_index.size(), 86u);
+  EXPECT_EQ(scene.glb_primitives.size(), 86u);
   for (const auto& [name, metadata] : scene.mesh_index) {
     EXPECT_FALSE(name.empty());
     EXPECT_FALSE(metadata.layer.empty());
@@ -553,30 +560,33 @@ TEST(Parser, StreamingDefinitionsPreservesGeometryAndHierarchy) {
   auto model = skp.parse();
   EXPECT_EQ(model.definitions.size(), 46);
   EXPECT_EQ(model.layers.size(), 14);
-  EXPECT_EQ(model.materials.size(), 15);
+  EXPECT_EQ(model.materials.size(), 1);
   EXPECT_EQ(model.dimensions.size(), 13);
 
   auto scene = skp.build_instanced_scene();
   EXPECT_FALSE(scene.mesh_resources.empty());
   EXPECT_EQ(scene.scene_hierarchy.name, "ROOT");
   EXPECT_FALSE(scene.scene_hierarchy.children.empty());
-  EXPECT_EQ(scene.gltf_materials.size(), 8);
+  EXPECT_EQ(scene.gltf_materials.size(), 2);
 
+  std::size_t surface_faces = 0;
   std::size_t total_faces = 0;
   for (const auto& res : scene.mesh_resources) {
     for (const auto& prim : res.primitives) {
       total_faces += prim.indices.size() / 3;
+      if (!prim.unpainted_back) {
+        surface_faces += prim.indices.size() / 3;
+      }
     }
   }
-  // 16883, not the long-pinned 16949: this fixture is the same real file
-  // openskp#285's overlapping-hole-triangulation fix targets (two
-  // ~0.69"-radius circular holes 0.33in apart on several definitions).
-  // 16949 was earcut_2d's pre-fix, undefined-behavior-for-self-
-  // intersecting-input count; the fix (see triangulator_test.cpp's
-  // OverlappingHolesMatchIndependentAnalyticalCircleUnionArea) changed it
-  // to the new, actually-well-defined value - a real, intentional
-  // behavior change, not a regression.
-  EXPECT_EQ(total_faces, 16883u);
+  // 18636 surface triangles (matching TypeScript, .NET, and Dart):
+  // Untitled.skp has both multi-hole stud faces and overlapping circular holes.
+  // The earlier ear-clipper under-covered multi-hole faces (16883 tris, 3.06 m^2
+  // missing); replacing it with Mapbox Earcut recovers those 1,753 triangles
+  // while keeping the overlapping-hole filter path. Every face in this fixture
+  // is unpainted, so GLB emits both front and back triangles (2 * 18636).
+  EXPECT_EQ(surface_faces, 18636u);
+  EXPECT_EQ(total_faces, 37272u);
 }
 
 // legacy_annotations.skp was generated with Python's own create() API
@@ -604,6 +614,73 @@ TEST(Parser, LegacySectionPlaneTextDimension) {
   EXPECT_FALSE(model.root().texts[0].hidden);
 
   EXPECT_EQ(model.root().dimensions.size(), 1u);
+}
+
+TEST(Parser, LegacyDualFaceTextureCoordsUsesFirstRecord) {
+  const auto dual_path = std::filesystem::path(OPENSKP_FIXTURES) /
+                         "../../../python/tests/fixtures/legacy_attribute_dictionaries_2017.skp";
+  const auto model = SkpFile::open(dual_path).parse();
+
+  const Definition* sree = nullptr;
+  for (const auto& [id, def] : model.definitions) {
+    (void)id;
+    if (def.name == "Sree") {
+      sree = &def;
+      break;
+    }
+  }
+  ASSERT_NE(sree, nullptr);
+
+  const Face* face12 = nullptr;
+  const Face* face4 = nullptr;
+  for (const auto& [fid, face] : sree->faces) {
+    (void)fid;
+    if (face.persistent_id == 44886u) face12 = &face;
+    if (face.persistent_id == 45773u) face4 = &face;
+  }
+  ASSERT_NE(face12, nullptr);
+  ASSERT_NE(face4, nullptr);
+
+  ASSERT_EQ(face12->loops.size(), 1u);
+  EXPECT_EQ(face12->loops[0].size(), 12u);
+  ASSERT_EQ(face4->loops.size(), 1u);
+  EXPECT_EQ(face4->loops[0].size(), 4u);
+  for (const Face* face : {face12, face4}) {
+    ASSERT_TRUE(face->normal.has_value());
+    EXPECT_NEAR((*face->normal)[0], 0.0, 1e-6);
+    EXPECT_NEAR((*face->normal)[1], -1.0, 1e-6);
+    EXPECT_NEAR((*face->normal)[2], 0.0, 1e-6);
+  }
+
+  // 12-corner face: first record starts ~(0, -0.834765), not ~(0, -0.95).
+  ASSERT_TRUE(face12->uv_transform.has_value());
+  ASSERT_TRUE(face12->uv_transform_back.has_value());
+  EXPECT_NEAR((*face12->uv_transform)[0], 0.0, 1e-6);
+  EXPECT_NEAR((*face12->uv_transform)[1], -0.834765, 1e-5);
+  EXPECT_NEAR((*face12->uv_transform_back)[0], 0.0, 1e-6);
+  EXPECT_NEAR((*face12->uv_transform_back)[1], -0.834765, 1e-5);
+  EXPECT_TRUE(face12->uv_projected);
+  EXPECT_TRUE(face12->uv_projected_back);
+
+  // 4-corner face: first record has identity front (unprojected) and ~(0, -0.834765) back.
+  ASSERT_TRUE(face4->uv_transform.has_value());
+  ASSERT_TRUE(face4->uv_transform_back.has_value());
+  EXPECT_NEAR((*face4->uv_transform)[0], 1.0, 1e-6);
+  EXPECT_NEAR((*face4->uv_transform)[1], 0.0, 1e-6);
+  EXPECT_NEAR((*face4->uv_transform)[4], 1.0, 1e-6);
+  EXPECT_NEAR((*face4->uv_transform_back)[0], 0.0, 1e-6);
+  EXPECT_NEAR((*face4->uv_transform_back)[1], -0.834765, 1e-5);
+  EXPECT_FALSE(face4->uv_projected);
+  EXPECT_TRUE(face4->uv_projected_back);
+
+  for (const auto& [fid, face] : sree->faces) {
+    (void)fid;
+    for (const auto& mat : {face.uv_transform, face.uv_transform_back}) {
+      if (mat.has_value()) {
+        EXPECT_FALSE(std::abs((*mat)[0]) < 1e-3 && std::abs((*mat)[1] + 0.95) < 0.02);
+      }
+    }
+  }
 }
 
 }  // namespace

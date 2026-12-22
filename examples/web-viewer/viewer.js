@@ -14,7 +14,17 @@ import {
   toDXF,
   toIFC,
   toJSON,
+  purge,
+  repair,
 } from './dist/index.mjs';
+import {
+  CHECK_CLEAN_MAX_BYTES,
+  analyzeSkpForClean,
+  formatBytes,
+  isVff2021Plus,
+  runClientPurge,
+  runClientRepair,
+} from './check-clean.js';
 
 // Application state variables
 let scene, camera, renderer, controls;
@@ -25,7 +35,35 @@ let selectedBoxHelper = null;
 let currentModel = null;
 let currentScene = null;
 let currentLoadedFilename = '';
+let currentRawBytes = null;
+let checkCleanBytes = null;
+let checkCleanFilename = '';
 let layerVisibility = {};
+
+// SketchUp-style edge lines drawn over every face. One shared material so the
+// toggle is a single visibility flip per overlay; overlays never take part in
+// raycasting (see buildEdgeOverlay), so selection still hits the face mesh.
+let showEdges = true;
+const edgeMaterial = new THREE.LineBasicMaterial({ color: 0x0b0c0f, transparent: true, opacity: 0.85 });
+// Edges whose two faces meet at less than this angle are treated as smooth
+// (curved, tessellated surfaces) and hidden - the same idea as SketchUp's
+// "soften edges", so a round table leg doesn't render as a cage of lines.
+const EDGE_THRESHOLD_DEGREES = 30;
+
+// Colour for faces that have no material of their own. The library colours
+// those by layer (the same choice every port makes - useful for "colour by
+// tag" exports), but SketchUp itself draws them in the style's default face
+// colour, so that's what a viewer should show: a Layer0 colour of
+// (255, 84, 84) otherwise paints every unpainted face bright red.
+const DEFAULT_FACE_SRGB = [236 / 255, 234 / 255, 228 / 255];
+
+// ?embed=1 renders a minimal, chrome-free viewer for embedding in another
+// page (openskp.com uses it for its hero): no sidebars or status bar, a gentle
+// auto-rotate until the visitor touches the model, and an "open full viewer"
+// link. Everything else - parsing, rendering, drag-and-drop - is identical.
+const isEmbed = new URLSearchParams(window.location.search).get('embed') === '1';
+if (isEmbed) document.body.classList.add('embed');
+let axesHelper = null;
 
 // Three.js Texture objects decoded from currentScene.textures, keyed by index
 // into that array - built lazily so a texture shared by several materials is
@@ -48,6 +86,19 @@ const sizeWarningMessage = document.getElementById('size-warning-message');
 const btnSizeCancel = document.getElementById('btn-size-cancel');
 const btnSizeProceed = document.getElementById('btn-size-proceed');
 const btnSizeWasm = document.getElementById('btn-size-wasm');
+const btnCheckClean = document.getElementById('btn-check-clean');
+const checkCleanOverlay = document.getElementById('check-clean-overlay');
+const ccModal = document.getElementById('cc-modal');
+const ccDropbar = document.getElementById('cc-dropbar');
+const ccFileLabel = document.getElementById('cc-file-label');
+const ccFileInput = document.getElementById('cc-file-input');
+const btnCcPick = document.getElementById('btn-cc-pick');
+const btnCcClose = document.getElementById('btn-cc-close');
+const btnCcDone = document.getElementById('btn-cc-done');
+const btnCcRepair = document.getElementById('btn-cc-repair');
+const btnCcPurge = document.getElementById('btn-cc-purge');
+const ccReport = document.getElementById('cc-report');
+const ccFeedback = document.getElementById('cc-feedback');
 
 // Lazily-initialized native (Emscripten/WASM) OpenSkp module, used only for
 // the large-file fast-preview path below - loading it eagerly would cost
@@ -135,10 +186,21 @@ function initViewport() {
   controls.enableDamping = true;
   controls.dampingFactor = 0.05;
   controls.maxPolarAngle = Math.PI / 2 + 0.1; // allow looking slightly below ground
+  if (isEmbed) {
+    controls.autoRotate = true;
+    controls.autoRotateSpeed = 0.8;
+    // Stop for good the moment the visitor takes control.
+    controls.addEventListener('start', () => { controls.autoRotate = false; });
+  }
 
   // Lighting
-  const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+  const ambientLight = new THREE.AmbientLight(0xffffff, 0.35);
   scene.add(ambientLight);
+
+  // Sky/ground light: lifts faces turned away from the key light so unlit
+  // sides read as a darker shade of the material, not as near-black.
+  const hemiLight = new THREE.HemisphereLight(0xdfe8ff, 0x3a3428, 0.75);
+  scene.add(hemiLight);
 
   const mainLight = new THREE.DirectionalLight(0xffffff, 0.8);
   mainLight.position.set(20, 40, 20);
@@ -157,7 +219,8 @@ function initViewport() {
   gridHelper.position.y = -0.01; // slightly lower than ground
   scene.add(gridHelper);
 
-  const axesHelper = new THREE.AxesHelper(5);
+  axesHelper = new THREE.AxesHelper(5);
+  axesHelper.visible = !isEmbed;
   scene.add(axesHelper);
 
   // Model Group Container
@@ -317,6 +380,9 @@ function clearScene() {
 
   // Traverse model group and dispose geometry & material
   modelGroup.traverse((child) => {
+    if (child.isLineSegments && child.userData && child.userData.isEdgeOverlay) {
+      child.geometry.dispose();
+    }
     if (child.isMesh) {
       if (child.geometry) child.geometry.dispose();
       if (child.material) {
@@ -450,6 +516,7 @@ function toggleLayer(layerName, visible) {
 
 // Fit camera view to bounding box of loaded model
 function zoomToFit() {
+  modelGroup.updateMatrixWorld(true);
   const box = new THREE.Box3().setFromObject(modelGroup);
   if (box.isEmpty()) return;
 
@@ -457,10 +524,15 @@ function zoomToFit() {
   const size = box.getSize(new THREE.Vector3());
 
   const maxDim = Math.max(size.x, size.y, size.z);
-  const fov = camera.fov * (Math.PI / 180);
-  let cameraZ = Math.abs(maxDim / 2 / Math.tan(fov / 2));
+  // Fit the model's bounding sphere inside the narrower of the vertical and
+  // horizontal fields of view. Using only the vertical FOV (as before) crops
+  // the model on portrait screens, where the horizontal FOV is the smaller.
+  const sphere = box.getBoundingSphere(new THREE.Sphere());
+  const vfov = camera.fov * (Math.PI / 180);
+  const hfov = 2 * Math.atan(Math.tan(vfov / 2) * camera.aspect);
+  let cameraZ = sphere.radius / Math.sin(Math.min(vfov, hfov) / 2);
 
-  cameraZ *= 1.35; // Add padding
+  cameraZ *= 1.05; // a little breathing room around the sphere
 
   // The camera's near/far planes and OrbitControls' zoom-out limit were
   // fixed constants (near=0.1, far=1000, no maxDistance) sized for the
@@ -485,10 +557,45 @@ function zoomToFit() {
   if (scene.fog) scene.fog.density = 3 / camera.far;
 
   // Animate camera to look at the model center
-  camera.position.set(center.x + cameraZ * 0.7, center.y + cameraZ * 0.5, center.z + cameraZ * 0.7);
+  const viewDir = new THREE.Vector3(0.7, 0.5, 0.7).normalize();
+  camera.position.copy(center).addScaledVector(viewDir, cameraZ);
   controls.target.copy(center);
   camera.lookAt(center);
   controls.update();
+}
+
+// True when a primitive's colour is the library's layer-colour fallback for
+// an unpainted face (see DEFAULT_FACE_SRGB): it equals the colour of the
+// layer the mesh was built on and matches none of the file's own materials.
+function isLayerFallbackColor(colorFactor, layerName) {
+  if (!currentModel || !colorFactor) return false;
+  const key = colorFactor.slice(0, 3).map((v) => Math.round(v * 255)).join(',');
+  const materials = currentModel.materials || [];
+  if (materials.some((m) => m.color && `${m.color.r},${m.color.g},${m.color.b}` === key)) return false;
+  const layer = (currentModel.layers || []).find((l) => l.name === (layerName || 'Layer0'));
+  return !!layer && `${layer.color.r},${layer.color.g},${layer.color.b}` === key;
+}
+
+// SketchUp-style outline for one mesh: only hard edges (see
+// EDGE_THRESHOLD_DEGREES). Excluded from raycasting so clicks select faces.
+function buildEdgeOverlay(geometry) {
+  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, EDGE_THRESHOLD_DEGREES), edgeMaterial);
+  edges.userData = { isEdgeOverlay: true };
+  edges.raycast = () => {};
+  edges.visible = showEdges;
+  return edges;
+}
+
+function setEdgesVisible(visible) {
+  showEdges = visible;
+  modelGroup.traverse((child) => {
+    if (child.userData && child.userData.isEdgeOverlay) child.visible = visible;
+  });
+  const btn = document.getElementById('btn-edges');
+  if (btn) {
+    btn.classList.toggle('active', visible);
+    btn.setAttribute('aria-pressed', String(visible));
+  }
 }
 
 // Load and Parse SKP ArrayBuffer
@@ -500,6 +607,9 @@ function loadSkpBuffer(arrayBuffer, filename) {
     try {
       clearScene();
       currentLoadedFilename = filename || 'model.skp';
+      currentRawBytes = arrayBuffer.byteLength <= CHECK_CLEAN_MAX_BYTES
+        ? new Uint8Array(arrayBuffer)
+        : null;
       
       const startTime = performance.now();
       // parseSkp() is the light, per-definition raw parse (version, layers,
@@ -540,11 +650,16 @@ function loadSkpBuffer(arrayBuffer, filename) {
         const matIdx = prim.materialIndex;
         let colorFactor = [0.6, 0.6, 0.6, 1.0];
         let baseColorTextureIndex = null;
+        let isColorized = false;
+        let doubleSided = true;
 
         if (currentScene.gltfMaterials && currentScene.gltfMaterials[matIdx]) {
-          const pbr = currentScene.gltfMaterials[matIdx].pbrMetallicRoughness;
+          const gltfMat = currentScene.gltfMaterials[matIdx];
+          const pbr = gltfMat.pbrMetallicRoughness;
           colorFactor = pbr.baseColorFactor;
           if (pbr.baseColorTexture) baseColorTextureIndex = pbr.baseColorTexture.index;
+          isColorized = Boolean(gltfMat.extras?.sketchup?.colorized);
+          doubleSided = Boolean(gltfMat.doubleSided);
         } else {
           // Attempt to find layer color
           const lay = currentModel.layers.find((l) => l.name === metadata.layer);
@@ -553,11 +668,19 @@ function loadSkpBuffer(arrayBuffer, filename) {
           }
         }
 
+        // OpenSKP's material colours are the file's own sRGB values scaled
+        // to 0-1 (not linear-light values as glTF factors usually are), so
+        // they're read as sRGB here. Reading them as linear washed every
+        // colour out - a walnut brown rendered as a pale salmon.
+        if (baseColorTextureIndex === null && isLayerFallbackColor(colorFactor, metadata.layer)) {
+          colorFactor = [...DEFAULT_FACE_SRGB, 1.0];
+        }
+
         const materialOptions = {
-          color: new THREE.Color(colorFactor[0], colorFactor[1], colorFactor[2]),
+          color: new THREE.Color().setRGB(colorFactor[0], colorFactor[1], colorFactor[2], THREE.SRGBColorSpace),
           roughness: 0.6,
           metalness: 0.1,
-          side: THREE.DoubleSide
+          side: doubleSided ? THREE.DoubleSide : THREE.FrontSide
         };
 
         // A textured material may be a cutout (leaf clusters, chain-link,
@@ -574,17 +697,31 @@ function loadSkpBuffer(arrayBuffer, filename) {
         if (baseColorTextureIndex !== null) {
           const texture = getSceneTexture(baseColorTextureIndex);
           if (texture) {
+            // Non-colorized textured materials store the image's average RGB in
+            // scene.gltfMaterials; reset material.color to white so Three.js does
+            // not multiply the texture by its own average colour (#657).
+            if (!isColorized) {
+              materialOptions.color = new THREE.Color(1, 1, 1);
+            }
             materialOptions.map = texture;
             materialOptions.transparent = true;
-            materialOptions.alphaTest = 0.5;
+            if (colorFactor[3] < 1.0) {
+              materialOptions.opacity = colorFactor[3];
+            } else {
+              materialOptions.alphaTest = 0.5;
+            }
           }
         }
 
         const material = new THREE.MeshStandardMaterial(materialOptions);
 
         const mesh = new THREE.Mesh(geometry, material);
+        if (prim.origin && (prim.origin[0] !== 0 || prim.origin[1] !== 0 || prim.origin[2] !== 0)) {
+          mesh.position.set(prim.origin[0], prim.origin[1], prim.origin[2]);
+        }
         mesh.castShadow = true;
         mesh.receiveShadow = true;
+        mesh.add(buildEdgeOverlay(geometry));
 
         // Store metadata details
         mesh.userData = {
@@ -616,9 +753,17 @@ function loadSkpBuffer(arrayBuffer, filename) {
     } catch (err) {
       console.error(err);
       statusText.textContent = `Error parsing ${filename}: ${err.message}`;
-      alert(`Failed to load file: ${err.message}`);
       btnExport.disabled = true;
       modelStats.style.visibility = 'hidden';
+      const rawBytes = new Uint8Array(arrayBuffer);
+      if (rawBytes.byteLength <= CHECK_CLEAN_MAX_BYTES && isVff2021Plus(rawBytes)) {
+        openCheckCleanWithBytes(rawBytes, filename || 'model.skp', {
+          banner: `Could not open "${filename}" directly (${err.message}). Inspecting for repair below.`,
+          isError: true,
+        });
+      } else {
+        alert(`Failed to load file: ${err.message}`);
+      }
     } finally {
       setLoader(false);
     }
@@ -652,6 +797,9 @@ function loadSkpBufferViaWasm(arrayBuffer, filename) {
 
       const gltf = await new Promise((resolve, reject) => {
         new GLTFLoader().parse(result.glbBytes.buffer, '', resolve, reject);
+      });
+      gltf.scene.traverse((child) => {
+        if (child.isMesh) child.add(buildEdgeOverlay(child.geometry));
       });
       modelGroup.add(gltf.scene);
 
@@ -903,17 +1051,251 @@ mtoggleInspector.addEventListener('click', () => {
 btnCloseLayers.addEventListener('click', () => setDrawer(panelLayers, mtoggleLayers, false));
 btnCloseInspector.addEventListener('click', () => setDrawer(panelInspector, mtoggleInspector, false));
 
+// View toolbar: zoom-to-fit and edge toggle, plus F / E keyboard shortcuts.
+const btnFit = document.getElementById('btn-fit');
+const btnEdges = document.getElementById('btn-edges');
+if (btnFit) btnFit.addEventListener('click', () => zoomToFit());
+if (btnEdges) btnEdges.addEventListener('click', () => setEdgesVisible(!showEdges));
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && checkCleanOverlay && !checkCleanOverlay.classList.contains('hidden')) {
+    checkCleanOverlay.classList.add('hidden');
+    return;
+  }
+  if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+  if (e.key === 'f' || e.key === 'F') zoomToFit();
+  if (e.key === 'e' || e.key === 'E') setEdgesVisible(!showEdges);
+});
+
+// ── Check & Clean modal (100% in-browser, #828) ────────────────────────
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function setCcFeedback(message, isError = false) {
+  if (!ccFeedback) return;
+  if (!message) {
+    ccFeedback.classList.add('hidden');
+    ccFeedback.classList.remove('error');
+    ccFeedback.textContent = '';
+    return;
+  }
+  ccFeedback.textContent = message;
+  ccFeedback.classList.toggle('error', isError);
+  ccFeedback.classList.remove('hidden');
+}
+
+function renderCheckCleanReport(analysis) {
+  if (!ccReport) return;
+  if (btnCcRepair) btnCcRepair.disabled = !analysis || !analysis.canRepair;
+  if (btnCcPurge) btnCcPurge.disabled = !analysis || !analysis.canPurge;
+
+  if (!analysis) {
+    ccFileLabel.textContent = 'No file selected yet — drop a .skp here or choose a file.';
+    ccReport.innerHTML =
+      '<div class="cc-empty">Drop a SketchUp 2021+ (.skp) file to inspect archive health, repair damage, or purge unused definitions, materials, tags, folders, and styles.</div>';
+    return;
+  }
+
+  ccFileLabel.textContent = `${analysis.filename} (${formatBytes(analysis.inputBytes)})`;
+  const parts = [];
+  parts.push(
+    `<div class="cc-verdict-row">` +
+      `<span class="cc-pill ${escapeHtml(analysis.verdictKind)}">${escapeHtml(analysis.verdict)}</span>` +
+      `<span style="font-size:0.78rem;color:var(--text-2);font-family:var(--font-mono)">${escapeHtml(formatBytes(analysis.inputBytes))}</span>` +
+    `</div>`
+  );
+  parts.push(`<p class="cc-message">${escapeHtml(analysis.message)}</p>`);
+
+  if (analysis.cliHint) {
+    parts.push(`<div class="cc-cli-box">${escapeHtml(analysis.cliHint)}</div>`);
+  }
+
+  if (analysis.repairPreview) {
+    const rp = analysis.repairPreview;
+    const stats = [
+      ['Archive entries', `${rp.entriesRecovered} intact, ${rp.entriesLost} lost`],
+      ['Repair fixes', `${rp.fixes.length} fix(es), ${rp.unrepaired.length} unrepaired`],
+    ];
+    if (analysis.purgePreview) {
+      const pp = analysis.purgePreview;
+      stats.push(
+        ['Model data', `${formatBytes(pp.modelDataBytesBefore)} → ${formatBytes(pp.modelDataBytesAfter)}`],
+        ['Definitions', `${pp.definitionsBefore} total, ${pp.definitionsRemoved} unused (${formatBytes(pp.definitionBytesRemoved)})`],
+        ['Materials / Tags', `${pp.materialsRemoved}/${pp.materialsBefore} mats, ${pp.tagsRemoved}/${pp.tagsBefore} tags`],
+        ['Folders / Styles', `${pp.tagFoldersRemoved}/${pp.tagFoldersBefore} folders, ${pp.stylesRemoved}/${pp.stylesBefore} styles`]
+      );
+    }
+    parts.push(
+      '<div class="cc-grid">' +
+        stats
+          .map(
+            ([label, val]) =>
+              `<div class="cc-stat"><div class="cc-stat-label">${escapeHtml(label)}</div><div class="cc-stat-val">${escapeHtml(val)}</div></div>`
+          )
+          .join('') +
+      '</div>'
+    );
+
+    if (rp.fixes.length > 0) {
+      parts.push(
+        '<div class="cc-list-block"><h4>Repairs ready</h4><ul class="cc-list">' +
+          rp.fixes.map((f) => `<li class="fix">+ ${escapeHtml(f)}</li>`).join('') +
+        '</ul></div>'
+      );
+    }
+    if (rp.unrepaired.length > 0) {
+      parts.push(
+        '<div class="cc-list-block"><h4>Could not be repaired automatically</h4><ul class="cc-list">' +
+          rp.unrepaired.map((u) => `<li class="unrep">! ${escapeHtml(u)}</li>`).join('') +
+        '</ul></div>'
+      );
+    }
+    if (analysis.purgeError && !analysis.canRepair) {
+      parts.push(
+        `<div class="cc-list-block"><h4>Purge check skipped</h4><ul class="cc-list"><li class="note">${escapeHtml(analysis.purgeError)}</li></ul></div>`
+      );
+    }
+  }
+
+  ccReport.innerHTML = parts.join('');
+}
+
+function openCheckCleanWithBytes(bytes, filename, feedbackOpts = null) {
+  checkCleanBytes = bytes;
+  checkCleanFilename = filename || 'model.skp';
+  setCcFeedback(feedbackOpts ? feedbackOpts.banner : '', Boolean(feedbackOpts && feedbackOpts.isError));
+  if (checkCleanOverlay) checkCleanOverlay.classList.remove('hidden');
+  if (bytes) {
+    const analysis = analyzeSkpForClean(bytes, checkCleanFilename, { purge, repair });
+    renderCheckCleanReport(analysis);
+  } else {
+    renderCheckCleanReport(null);
+  }
+}
+
+function inspectFileInCheckClean(file) {
+  if (!file) return;
+  if (!file.name.toLowerCase().endsWith('.skp')) {
+    setCcFeedback('Please choose a .skp file.', true);
+    return;
+  }
+  if (file.size > CHECK_CLEAN_MAX_BYTES) {
+    checkCleanBytes = null;
+    checkCleanFilename = file.name;
+    setCcFeedback('', false);
+    renderCheckCleanReport({
+      filename: file.name,
+      inputBytes: file.size,
+      status: 'too-large',
+      verdict: 'Too large for browser',
+      verdictKind: 'warn',
+      message:
+        `This file is ${formatBytes(file.size)}, above the ${formatBytes(CHECK_CLEAN_MAX_BYTES)} browser limit. ` +
+        'For larger files (including models over 4 GiB), run openskp purge or openskp repair from the command line.',
+      cliHint: `openskp purge "${file.name}" "${file.name.replace(/\.skp$/i, '')}_purged.skp"`,
+      canRepair: false,
+      canPurge: false,
+      repairPreview: null,
+      purgePreview: null,
+      purgeError: null,
+    });
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    openCheckCleanWithBytes(new Uint8Array(ev.target.result), file.name);
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+if (btnCheckClean) {
+  btnCheckClean.addEventListener('click', () => {
+    openCheckCleanWithBytes(currentRawBytes, currentLoadedFilename);
+  });
+}
+if (btnCcClose) btnCcClose.addEventListener('click', () => checkCleanOverlay.classList.add('hidden'));
+if (btnCcDone) btnCcDone.addEventListener('click', () => checkCleanOverlay.classList.add('hidden'));
+if (checkCleanOverlay) {
+  checkCleanOverlay.addEventListener('click', (e) => {
+    if (e.target === checkCleanOverlay) checkCleanOverlay.classList.add('hidden');
+  });
+}
+if (btnCcPick && ccFileInput) {
+  btnCcPick.addEventListener('click', () => ccFileInput.click());
+  ccFileInput.addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    if (file) inspectFileInCheckClean(file);
+    ccFileInput.value = '';
+  });
+}
+if (ccModal && ccDropbar) {
+  ['dragenter', 'dragover'].forEach((evName) => {
+    ccModal.addEventListener(evName, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      ccDropbar.classList.add('dragover');
+    });
+  });
+  ccModal.addEventListener('dragleave', () => ccDropbar.classList.remove('dragover'));
+  ccModal.addEventListener('drop', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    ccDropbar.classList.remove('dragover');
+    const file = e.dataTransfer && e.dataTransfer.files[0];
+    if (file) inspectFileInCheckClean(file);
+  });
+}
+if (btnCcRepair) {
+  btnCcRepair.addEventListener('click', () => {
+    if (!checkCleanBytes) return;
+    try {
+      const { data, downloadName, result } = runClientRepair(checkCleanBytes, checkCleanFilename, { repair });
+      downloadFile(downloadName, data, 'application/octet-stream');
+      openCheckCleanWithBytes(data, downloadName, {
+        banner: `Repaired (${result.fixes.length} fix(es)) and downloaded ${downloadName}. Loaded into the viewer.`,
+        isError: false,
+      });
+      loadSkpBuffer(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength), downloadName);
+    } catch (err) {
+      setCcFeedback(`Repair failed: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
+  });
+}
+if (btnCcPurge) {
+  btnCcPurge.addEventListener('click', () => {
+    if (!checkCleanBytes) return;
+    try {
+      const { data, downloadName, result } = runClientPurge(checkCleanBytes, checkCleanFilename, { purge });
+      const saved = Math.max(0, result.inputBytes - (result.outputBytes || data.length));
+      downloadFile(downloadName, data, 'application/octet-stream');
+      openCheckCleanWithBytes(data, downloadName, {
+        banner: `Purged (${result.definitionsRemoved} def(s), ${result.materialsRemoved} mat(s), ${result.tagsRemoved} tag(s), saved ${formatBytes(saved)} on disk) and downloaded ${downloadName}.`,
+        isError: false,
+      });
+      loadSkpBuffer(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength), downloadName);
+    } catch (err) {
+      setCcFeedback(`Purge failed: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
+  });
+}
+
 // Kickstart
 initViewport();
 initDragAndDrop();
 setLoader(false);
 
-// Load a real, non-trivial sample model by default so a first-time visitor
-// sees something rendered immediately instead of an empty drop zone - the
-// AI-generated chair + table showcase model (see docs/AI_MODELING.md).
+// Load a real sample model by default so a first-time visitor sees something
+// rendered immediately instead of an empty drop zone: a small house written
+// by OpenSKP's own writer (samples/make_modern_house.py), so the first thing
+// on screen is a file this project both wrote and read back. Every face has
+// an explicit material, so it renders the same in SketchUp and here.
 // Failure here (e.g. a deployment that doesn't bundle samples/) just falls
 // back to the normal empty "drop a file" state, silently.
-fetch('samples/chair_and_table.skp')
+fetch('samples/modern_house.skp')
   .then((res) => (res.ok ? res.arrayBuffer() : Promise.reject(res.status)))
-  .then((buffer) => loadSkpBuffer(buffer, 'chair_and_table.skp'))
+  .then((buffer) => loadSkpBuffer(buffer, 'modern_house.skp'))
   .catch((err) => console.warn('Default sample model did not load:', err));

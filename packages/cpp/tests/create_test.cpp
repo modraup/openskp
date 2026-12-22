@@ -232,6 +232,36 @@ TEST(Create, TexturedMaterialRoundTrips) {
   EXPECT_EQ(*mat.texture->data, fake_png_bytes());
 }
 
+TEST(Create, TexturedMaterialFromBytesRoundTrips) {
+  auto builder = create();
+  TextureMaterialOptions topts;
+  topts.width = 24.0;
+  topts.height = 12.0;
+  int brick = builder->add_texture_material_bytes("Brick", fake_png_bytes(), topts);
+  EXPECT_EQ(builder->add_texture_material_bytes("Brick", fake_png_bytes()), brick);
+  FaceOptions opts;
+  opts.material = brick;
+  builder->add_face({{0, 0, 0}, {100, 0, 0}, {100, 100, 0}, {0, 100, 0}}, opts);
+
+  SkpModel model = round_trip(*builder);
+  ASSERT_EQ(model.materials.size(), 1u);
+  const Material& mat = model.materials[0];
+  EXPECT_EQ(mat.name, "Brick");
+  ASSERT_TRUE(mat.texture.has_value());
+  ASSERT_TRUE(mat.texture->data.has_value());
+  EXPECT_EQ(*mat.texture->data, fake_png_bytes());
+  EXPECT_EQ(mat.texture->filename, "Brick.png");
+  EXPECT_DOUBLE_EQ(mat.texture->width, 24.0);
+  EXPECT_DOUBLE_EQ(mat.texture->height, 12.0);
+}
+
+TEST(Create, TexturedMaterialFromBytesRejectsEmptyAndUnknownBytes) {
+  auto builder = create();
+  EXPECT_THROW(builder->add_texture_material_bytes("Empty", ByteBuffer{}), SkpWriteError);
+  EXPECT_THROW(builder->add_texture_material_bytes("Gif", ByteBuffer{'G', 'I', 'F', '8', '9', 'a'}),
+               SkpWriteError);
+}
+
 TEST(Create, TexturedMaterialDefaultAppliedHeightIsOneNotCorrupted) {
   // Regression test for a real bug: until 2026-08-28, an omitted
   // applied_height wrote a corrupted internal sentinel byte pattern
@@ -358,6 +388,40 @@ TEST(Create, OmittedOpacityStaysFullyOpaque) {
 
   ASSERT_EQ(model.materials.size(), 1u);
   EXPECT_DOUBLE_EQ(model.materials[0].transparency, 1.0);
+}
+
+TEST(Create, RgbaAlphaBelow255BecomesOpacityAndExplicitOpacityWins) {
+  auto builder = create();
+  int glass = builder->add_material("Glass", Color4{170, 205, 225, 90});
+  int explicit_mat = builder->add_material("Explicit", Color4{170, 205, 225, 90}, 0.5);
+  int solid = builder->add_material("Solid", Color3{10, 20, 30});
+  FaceOptions f1;
+  f1.material = glass;
+  builder->add_face({{0, 0, 0}, {100, 0, 0}, {100, 100, 0}, {0, 100, 0}}, f1);
+  FaceOptions f2;
+  f2.material = explicit_mat;
+  builder->add_face({{0, 0, 10}, {100, 0, 10}, {100, 100, 10}, {0, 100, 10}}, f2);
+  FaceOptions f3;
+  f3.material = solid;
+  builder->add_face({{0, 0, 20}, {100, 0, 20}, {100, 100, 20}, {0, 100, 20}}, f3);
+
+  SkpModel model = round_trip(*builder);
+  ASSERT_EQ(model.materials.size(), 3u);
+  auto find_mat = [&](const std::string& name) -> const Material& {
+    for (const auto& m : model.materials) {
+      if (m.name == name) return m;
+    }
+    throw std::runtime_error("missing material: " + name);
+  };
+  const auto& mat_glass = find_mat("Glass");
+  EXPECT_EQ(mat_glass.color, (Color4{170, 205, 225, 255}));
+  EXPECT_NEAR(mat_glass.transparency, 90.0 / 255.0, 1e-9);
+  const auto& mat_explicit = find_mat("Explicit");
+  EXPECT_EQ(mat_explicit.color, (Color4{170, 205, 225, 255}));
+  EXPECT_NEAR(mat_explicit.transparency, 0.5, 1e-9);
+  const auto& mat_solid = find_mat("Solid");
+  EXPECT_EQ(mat_solid.color, (Color4{10, 20, 30, 255}));
+  EXPECT_DOUBLE_EQ(mat_solid.transparency, 1.0);
 }
 
 TEST(Create, AddImagePlacesARealImageEntityNotAPlainTexturedFace) {
@@ -648,9 +712,14 @@ TEST(Create, EachNestedLevelKeepsItsOwnInstanceNameInMeshIndex) {
 
   Scene scene = SkpFile::from_buffer(builder->to_bytes()).build_scene();
   std::vector<std::string> names;
-  for (const auto& [geom_name, meta] : scene.mesh_index) names.push_back(meta.name);
+  for (const auto& prim : scene.surface_primitives()) {
+    names.push_back(scene.mesh_index.at(prim.geom_name).name);
+  }
   std::sort(names.begin(), names.end());
   EXPECT_EQ(names, (std::vector<std::string>{"LeafInstance", "MiddleInstance", "OuterInstance"}));
+  std::set<std::string> all_names;
+  for (const auto& [geom_name, meta] : scene.mesh_index) all_names.insert(meta.name);
+  EXPECT_EQ(all_names, (std::set<std::string>(names.begin(), names.end())));
 }
 
 TEST(Create, DefinitionCannotNestAnInstanceOfItself) {
@@ -743,6 +812,68 @@ TEST(Create, FaceWithHoleHasTwoLoops) {
   EXPECT_EQ(model.root().edges.size(), 8u);
 }
 
+namespace {
+
+std::vector<std::vector<Point3>> read_back_loops(const std::vector<Point3>& wall,
+                                                 const std::vector<Point3>& hole) {
+  auto builder = create();
+  FaceOptions opts;
+  opts.holes = {hole};
+  builder->add_face(wall, opts);
+  SkpModel model = round_trip(*builder);
+  const auto& root = model.root();
+  std::vector<std::vector<Point3>> loops;
+  for (const auto& loop : root.faces.begin()->second.loops) {
+    std::vector<Point3> ring;
+    for (const CoEdge& co_edge : loop) {
+      const Edge& edge = root.edges.at(co_edge.edge_id);
+      const Vertex& v = root.vertices.at(co_edge.orientation == 1 ? edge.v1_id : edge.v2_id);
+      ring.push_back({v.x, v.y, v.z});
+    }
+    loops.push_back(ring);
+  }
+  return loops;
+}
+
+double newell_z(const std::vector<Point3>& ring) {
+  double z = 0;
+  for (std::size_t i = 0; i < ring.size(); ++i) {
+    const Point3& p = ring[i];
+    const Point3& q = ring[(i + 1) % ring.size()];
+    z += (p[0] - q[0]) * (p[1] + q[1]);
+  }
+  return z;
+}
+
+}  // namespace
+
+// SketchUp always saves a hole wound opposite to its face's outer boundary and readers can depend
+// on it (#815), so the writer reverses a hole passed wound the same way as the boundary.
+TEST(Create, HoleIsSavedWoundOppositeToTheOuterBoundary) {
+  for (bool flip_wall : {false, true}) {
+    for (bool flip_hole : {false, true}) {
+      std::vector<Point3> wall = {{0, 0, 0}, {200, 0, 0}, {200, 100, 0}, {0, 100, 0}};
+      std::vector<Point3> window = {{80, 30, 0}, {120, 30, 0}, {120, 70, 0}, {80, 70, 0}};
+      if (flip_wall) std::reverse(wall.begin(), wall.end());
+      if (flip_hole) std::reverse(window.begin(), window.end());
+      auto loops = read_back_loops(wall, window);
+      ASSERT_EQ(loops.size(), 2u);
+      EXPECT_EQ(loops[0], wall);
+      EXPECT_EQ(loops[1].size(), 4u);
+      EXPECT_LT(newell_z(loops[0]) * newell_z(loops[1]), 0)
+          << "wall reversed: " << flip_wall << ", hole reversed: " << flip_hole;
+    }
+  }
+}
+
+TEST(Create, HoleAlreadyWoundOppositeIsWrittenUnchanged) {
+  std::vector<Point3> wall = {{0, 0, 0}, {200, 0, 0}, {200, 100, 0}, {0, 100, 0}};
+  std::vector<Point3> opposite = {{80, 70, 0}, {120, 70, 0}, {120, 30, 0}, {80, 30, 0}};
+  auto loops = read_back_loops(wall, opposite);
+  ASSERT_EQ(loops.size(), 2u);
+  EXPECT_EQ(loops[1], opposite);
+}
+
 TEST(Create, HoleNeedsAtLeast3Points) {
   auto builder = create();
   FaceOptions opts;
@@ -799,6 +930,27 @@ TEST(Create, ArcProducesEdgesButNoFace) {
   EXPECT_EQ(model.root().edges.size(), 8u);
 }
 
+TEST(Create, CircleAndArcRejectNonPositiveRadiusAndLeaveBuilderUsable) {
+  for (double r : {-5.0, -0.001, 0.0, -0.0}) {
+    auto builder = create();
+    {
+      auto& wheel = builder->add_component_definition("Wheel");
+      EXPECT_THROW(wheel.add_circle({0, 0, 0}, {0, 0, 1}, r), SkpWriteError);
+      EXPECT_THROW(wheel.add_arc({0, 0, 0}, {0, 0, 1}, r, 0.0, 1.0), SkpWriteError);
+      wheel.add_face({{0, 0, 0}, {1, 0, 0}, {1, 1, 0}});
+    }
+    EXPECT_THROW(builder->add_circle({0, 0, 0}, {0, 0, 1}, r), SkpWriteError);
+    EXPECT_THROW(builder->add_arc({0, 0, 0}, {0, 0, 1}, r, 0.0, 1.0), SkpWriteError);
+  }
+
+  auto usable = create();
+  EXPECT_THROW(usable->add_circle({0, 0, 0}, {0, 0, 1}, -5.0), SkpWriteError);
+  EXPECT_THROW(usable->add_arc({0, 0, 0}, {0, 0, 1}, -5.0, 0.0, 1.0), SkpWriteError);
+  usable->add_circle({0, 0, 0}, {0, 0, 1}, 5.0);
+  SkpModel model = round_trip(*usable);
+  EXPECT_EQ(model.root().faces.size(), 1u);
+}
+
 TEST(Create, PolylineProducesEdgesButNoFace) {
   auto builder = create();
   builder->add_polyline({{0, 0, 0}, {10, 10, 0}, {20, 0, 0}, {30, 10, 0}});
@@ -818,6 +970,33 @@ TEST(Create, ClosedPolylineConnectsLastPointToFirst) {
   SkpModel model = round_trip(*builder);
   EXPECT_EQ(model.root().vertices.size(), 4u);
   EXPECT_EQ(model.root().edges.size(), 4u);
+}
+
+TEST(Create, PolylineLayerRoundTripsOnEveryEdge) {
+  auto builder = create();
+  const int walls = builder->add_layer("Walls");
+  PolylineOptions opts;
+  opts.layer = walls;
+  builder->add_polyline({{0, 0, 0}, {10, 0, 0}, {10, 10, 0}}, opts);
+  builder->add_polyline({{0, 20, 0}, {10, 20, 0}});
+
+  SkpModel model = round_trip(*builder);
+  ASSERT_EQ(model.root().edges.size(), 3u);
+  int on_walls = 0;
+  int untagged = 0;
+  for (const auto& [id, edge] : model.root().edges) {
+    if (edge.layer == "Walls") ++on_walls;
+    if (edge.layer.empty() || edge.layer == "Layer0") ++untagged;
+  }
+  EXPECT_EQ(on_walls, 2);
+  EXPECT_EQ(untagged, 1);
+}
+
+TEST(Create, PolylineRejectsAForeignLayerHandle) {
+  auto builder = create();
+  PolylineOptions opts;
+  opts.layer = 42;
+  EXPECT_THROW(builder->add_polyline({{0, 0, 0}, {10, 0, 0}}, opts), SkpWriteError);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1108,6 +1287,78 @@ TEST(Create, SectionPlaneTextDimensionRoundTrip) {
   EXPECT_EQ(model.root().dimensions.size(), 1u);
 }
 
+TEST(Create, DimensionTextOverrideRoundTrips) {
+  auto builder = create();
+  builder->add_face({{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}});
+  DimensionOptions custom;
+  custom.text = "Wall A";
+  builder->add_dimension({0, 0, 0}, {10, 0, 0}, Point3{0, -5, 0}, custom);
+  builder->add_dimension({0, 0, 0}, {0, 10, 0}, Point3{-5, 0, 0}, DimensionOptions{});
+
+  SkpModel model = round_trip(*builder);
+  ASSERT_EQ(model.root().dimensions.size(), 2u);
+  EXPECT_EQ(model.root().dimensions[0].text, "Wall A");
+  EXPECT_TRUE(model.root().dimensions[1].text.empty());
+}
+
+void expect_vec3(const std::optional<Vec3>& actual, const Vec3& expected) {
+  ASSERT_TRUE(actual);
+  for (int i = 0; i < 3; ++i) EXPECT_NEAR((*actual)[i], expected[i], 1e-9);
+}
+
+TEST(Create, DimensionMeasureAxisRoundTrips) {
+  // SketchUp's X/Y/Z dimensions measure the span's component along an axis: the frame X axis
+  // with the plane-X constraint. A diagonal span keeps both endpoints and the axis.
+  auto builder = create();
+  builder->add_face({{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}});
+  DimensionOptions along_x;
+  along_x.measure_axis = Point3{-2, 0, 0};
+  builder->add_dimension({0, 0, 0}, {10, 4, 6}, Point3{0, 0, 3}, along_x);
+  DimensionOptions along_z;
+  along_z.measure_axis = Point3{0, 0, 1};
+  // The offset's component along the axis is dropped, as for an aligned dimension.
+  builder->add_dimension({1, 2, 3}, {4, 6, 8}, Point3{-5, 0, 7}, along_z);
+  builder->add_dimension({0, 0, 0}, {3, 4, 0}, Point3{0, 0, 2}, DimensionOptions{});
+
+  SkpModel model = round_trip(*builder);
+  ASSERT_EQ(model.root().dimensions.size(), 3u);
+  const auto& x = model.root().dimensions[0];
+  expect_vec3(x.a, {0, 0, 0});
+  expect_vec3(x.b, {10, 4, 6});
+  EXPECT_EQ(x.axis, 1);
+  expect_vec3(x.axis_direction, {-1, 0, 0});
+  expect_vec3(x.offset_vector, {0, 0, 3});
+
+  const auto& z = model.root().dimensions[1];
+  expect_vec3(z.b, {4, 6, 8});
+  EXPECT_EQ(z.axis, 1);
+  expect_vec3(z.axis_direction, {0, 0, 1});
+  expect_vec3(z.offset_vector, {-5, 0, 0});
+
+  // Without a measure axis the frame X axis is the span, as before.
+  const auto& aligned = model.root().dimensions[2];
+  EXPECT_EQ(aligned.axis, 1);
+  expect_vec3(aligned.axis_direction, {0.6, 0.8, 0});
+}
+
+TEST(Create, DimensionMeasureAxisRejectsDegenerateAxes) {
+  auto builder = create();
+  auto& definition = builder->add_component_definition("Dims");
+  DimensionOptions zero;
+  zero.measure_axis = Point3{0, 0, 0};
+  EXPECT_THROW(builder->add_dimension({0, 0, 0}, {10, 0, 0}, Point3{0, 3, 0}, zero), SkpWriteError);
+  DimensionOptions across;
+  across.measure_axis = Point3{0, 1, 0};
+  EXPECT_THROW(builder->add_dimension({0, 0, 0}, {10, 0, 0}, Point3{0, 0, 3}, across),
+               SkpWriteError);
+  DimensionOptions infinite;
+  infinite.measure_axis = Point3{INFINITY, 0, 0};
+  EXPECT_THROW(builder->add_dimension({0, 0, 0}, {10, 0, 0}, Point3{0, 3, 0}, infinite),
+               SkpWriteError);
+  EXPECT_THROW(definition.add_dimension({0, 0, 0}, {10, 0, 0}, Point3{0, 3, 0}, across),
+               SkpWriteError);
+}
+
 TEST(Create, SectionPlaneNormalizesANonUnitNormal) {
   auto builder = create();
   builder->add_face({{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}});
@@ -1163,7 +1414,7 @@ TEST(Create, AnnotationDrawingPropertiesRoundTrip) {
   EXPECT_TRUE(text.hidden);
   ASSERT_TRUE(text.point && text.label_point);
   EXPECT_EQ(*text.point, (Vec3{2, 3, 4}));
-  EXPECT_EQ(*text.label_point, (Vec3{2, 3, 9}));
+  EXPECT_EQ(*text.label_point, (Vec3{0, 0, 5}));
   const Definition* definition = nullptr;
   for (const auto& pair : model.definitions)
     if (pair.second.name == "TextOnly") definition = &pair.second;
@@ -1204,7 +1455,7 @@ TEST(Create, LeaderlessModelTextRetainsBothPointsAndVisibility) {
       const auto& text = owner.texts[i];
       ASSERT_TRUE(text.point && text.label_point);
       EXPECT_EQ(*text.point, (Vec3{5, 6, 7}));
-      EXPECT_EQ(*text.label_point, (Vec3{7, 9, 11}));
+      EXPECT_EQ(*text.label_point, (Vec3{2, 3, 4}));
       EXPECT_NE(text.leader_type, 0);  // zero would turn it into screen text in SketchUp
       EXPECT_EQ(text.display_leader, i == 3 || i == 5);
     }
@@ -1279,6 +1530,50 @@ TEST(Create, GuideOptionsRejectAForeignLayerHandle) {
   EXPECT_THROW(builder->add_construction_point({1, 2, 3}, GuideOptions{42, false}), SkpWriteError);
 }
 
+TEST(Create, SectionPlaneOptionsRoundTripLayerAndHiddenFlag) {
+  auto builder = create();
+  const int cuts = builder->add_layer("Cuts");
+  builder->add_face({{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}});
+  SectionPlaneOptions opts;
+  opts.layer = cuts;
+  opts.hidden = true;
+  opts.locked = true;
+  builder->add_section_plane({0, 0, 5}, {0, 0, 1}, opts);
+  builder->add_section_plane({0, 5, 0}, {0, 1, 0});
+
+  SkpModel model = round_trip(*builder);
+  ASSERT_EQ(model.root().section_planes.size(), 2u);
+  EXPECT_EQ(model.root().section_planes[0].layer, "Cuts");
+  EXPECT_TRUE(model.root().section_planes[0].hidden);
+  EXPECT_FALSE(model.root().section_planes[1].hidden);
+  EXPECT_NE(model.root().section_planes[1].layer, "Cuts");
+}
+
+TEST(Create, SectionPlaneInsideAComponentDefinition) {
+  auto builder = create();
+  auto& def = builder->add_component_definition("Room");
+  def.add_face({{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}});
+  def.add_section_plane({0, 0, 3}, {0, 0, -1});
+  def.close();
+  builder->add_instance(def);
+
+  SkpModel model = round_trip(*builder);
+  std::size_t planes = 0;
+  for (const auto& [id, d] : model.definitions) {
+    if (d.name == "Room") planes += d.section_planes.size();
+  }
+  EXPECT_EQ(planes, 1u);
+  EXPECT_TRUE(model.root().section_planes.empty());
+}
+
+TEST(Create, SectionPlaneRejectsAForeignLayerHandle) {
+  auto builder = create();
+  builder->add_face({{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}});
+  SectionPlaneOptions opts;
+  opts.layer = 42;
+  EXPECT_THROW(builder->add_section_plane({0, 0, 0}, {0, 0, 1}, opts), SkpWriteError);
+}
+
 TEST(Create, AddSectionPlaneRejectsAZeroNormal) {
   auto builder = create();
   builder->add_face({{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}});
@@ -1334,6 +1629,8 @@ TEST(Create, NestedDefinitionConstructionRoundTrips) {
 }
 
 TEST(Create, ModelGuidIsUniquePerBuilderAndStableAcrossWrites) {
+  const ByteBuffer default_blank{0xbc, 0x4b, 0x77, 0x76, 0xde, 0x1c, 0xba, 0x5f,
+                                 0xb9, 0xba, 0x69, 0x14, 0xfe, 0x7e, 0x4b, 0xda};
   auto first = create();
   auto second = create();
   first->add_face(square_pts());
@@ -1343,11 +1640,29 @@ TEST(Create, ModelGuidIsUniquePerBuilderAndStableAcrossWrites) {
   ASSERT_GE(b.size(), 68u);
   ASSERT_GE(again.size(), 68u);
   const ByteBuffer guid(a.begin() + 52, a.begin() + 68);
+  EXPECT_NE(guid, default_blank);
   EXPECT_NE(guid, ByteBuffer(b.begin() + 52, b.begin() + 68));
   EXPECT_EQ(guid, ByteBuffer(again.begin() + 52, again.begin() + 68));
   // Version/variant bits in Windows GUID order.
   EXPECT_EQ(guid[7] & 0xf0, 0x40);
   EXPECT_EQ(guid[8] & 0xc0, 0x80);
+}
+
+TEST(Create, OpenExistingPreservesModelGuid) {
+  const ByteBuffer native{0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x46,
+                          0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+  const auto tmp = std::filesystem::temp_directory_path() / "openskp_preserve_model_guid_test.skp";
+  {
+    auto builder = create();
+    builder->set_guid("00112233-4455-4677-8899-aabbccddeeff");
+    builder->add_face(square_pts());
+    builder->save(tmp);
+  }
+  const auto reopened = open_existing(tmp);
+  const auto rebuilt = reopened.builder->to_bytes();
+  std::filesystem::remove(tmp);
+  ASSERT_GE(rebuilt.size(), 68u);
+  EXPECT_EQ(ByteBuffer(rebuilt.begin() + 52, rebuilt.begin() + 68), native);
 }
 
 TEST(Create, ExplicitModelGuidUsesNativeByteOrder) {
@@ -1429,6 +1744,11 @@ TEST(Create, DefaultDefinitionGuidsAreDistinctAndStable) {
     EXPECT_EQ(entry.second.guid, second.definitions.at(entry.first).guid);
 }
 
+template <typename CharT, std::size_t N>
+std::string utf8_str(const CharT (&s)[N]) {
+  return std::string(reinterpret_cast<const char*>(s), N - 1);
+}
+
 TEST(Create, AttributeStringsCrossMfcLengthBoundaries) {
   for (const std::size_t length : {254u, 255u, 256u, 65533u, 65534u, 65535u, 65536u}) {
     SCOPED_TRACE(length);
@@ -1439,7 +1759,7 @@ TEST(Create, AttributeStringsCrossMfcLengthBoundaries) {
     InstanceOptions options;
     options.attribute_dict_name = "RoundTrip";
     const std::string ascii(length, 'x');
-    const std::string unicode = std::string(length - 2, 'x') + u8"\U0001F600";
+    const std::string unicode = std::string(length - 2, 'x') + utf8_str(u8"\U0001F600");
     options.attributes["ascii"] = ascii;
     options.attributes["unicode"] = unicode;
     builder->add_instance(definition, options);
@@ -1472,7 +1792,7 @@ TEST(Create, MalformedUtf16AttributeStringsUseReplacementCharacters) {
   const auto parsed = SkpFile::from_buffer(bytes).parse();
   ASSERT_EQ(parsed.root().instances.size(), 1u);
   const auto& attrs = parsed.root().instances.front().attribute_dictionaries.at("RoundTrip");
-  EXPECT_EQ(attrs.at("damaged").text, u8"\uFFFD\uFFFDY\U0001F600");
+  EXPECT_EQ(attrs.at("damaged").text, utf8_str(u8"\uFFFD\uFFFDY\U0001F600"));
   EXPECT_EQ(attrs.at("intact").text, "still readable");
 
   // A trailing high surrogate cannot read into the next archive field.
@@ -1481,7 +1801,688 @@ TEST(Create, MalformedUtf16AttributeStringsUseReplacementCharacters) {
   ASSERT_EQ(trailing.root().instances.size(), 1u);
   EXPECT_EQ(
       trailing.root().instances.front().attribute_dictionaries.at("RoundTrip").at("damaged").text,
-      u8"\uFFFD\uFFFDY\uFFFD\uFFFD");
+      utf8_str(u8"\uFFFD\uFFFDY\uFFFD\uFFFD"));
+}
+
+TEST(Create, MultipleAttributeDictsPreserveOrderAndRoundTripAcrossEntities) {
+  auto utf16_offset = [](const ByteBuffer& haystack, const std::string& ascii) -> std::size_t {
+    ByteBuffer needle;
+    needle.reserve(ascii.size() * 2);
+    for (char c : ascii) {
+      needle.push_back(static_cast<std::uint8_t>(c));
+      needle.push_back(0);
+    }
+    auto it = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end());
+    return it == haystack.end() ? std::string::npos
+                                : static_cast<std::size_t>(std::distance(haystack.begin(), it));
+  };
+
+  auto builder = create();
+  DefinitionOptions def_opts;
+  def_opts.attribute_dicts = {
+      {"z_def_first", {{"part", std::string{"Stud"}}}},
+      {"a_def_second", {{"rev", std::int32_t{2}}}},
+  };
+  auto& stud = builder->add_component_definition("Stud", def_opts);
+
+  FaceOptions face_opts;
+  face_opts.attribute_dicts = {
+      {"z_face_first", {{"area", 12.5}}},
+      {"a_face_second", {{"tag", std::string{"panel"}}}},
+  };
+  stud.add_face({{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}}, face_opts);
+
+  CircleOptions circle_opts;
+  circle_opts.attribute_dicts = {
+      {"z_circ_first", {{"r", 5.0}}},
+      {"a_circ_second", {{"seg", std::int32_t{24}}}},
+  };
+  stud.add_circle({0, 0, 5}, {0, 0, 1}, 5.0, circle_opts);
+  stud.close();
+
+  auto& assembly = builder->add_component_definition("Assembly");
+  InstanceOptions nested_inst;
+  nested_inst.attribute_dicts = {
+      {"z_nest_inst", {{"idx", std::int32_t{1}}}},
+      {"a_nest_inst", {{"code", std::string{"N1"}}}},
+  };
+  assembly.add_instance(stud, nested_inst);
+
+  GroupInstanceOptions nested_grp;
+  nested_grp.name = "NestedGroup";
+  nested_grp.attribute_dicts = {
+      {"z_nest_grp", {{"g", std::int32_t{1}}}},
+      {"a_nest_grp", {{"h", std::int32_t{2}}}},
+  };
+  assembly.add_group_instance(stud, nested_grp);
+  assembly.close();
+
+  GroupOptions grp_opts;
+  grp_opts.name = "W-1";
+  grp_opts.attribute_dicts = {
+      {"z_grp_first", {{"depth", 15.5}}},
+      {"m_grp_second", {{"sku", std::string{"GRP-1"}}}},
+      {"a_grp_third", {{"guide", std::int32_t{1}}}},
+  };
+  auto& grp = builder->add_group(grp_opts);
+  grp.add_face({{0, 0, 0}, {5, 0, 0}, {5, 5, 0}});
+  grp.close();
+
+  InstanceOptions inst_opts;
+  inst_opts.attribute_dicts = {
+      {"z_inst_first", {{"part", std::string{"Stud"}}, {"depth", 94.92}}},
+      {"dynamic_attributes", {{"count", std::int32_t{4}}}},
+      {"a_inst_third", {{"guide", std::int32_t{1}}}},
+  };
+  builder->add_instance(assembly, inst_opts);
+
+  const ByteBuffer bytes = builder->to_bytes();
+  // Exact caller-supplied list order (non-alphabetical) is preserved in the written archive.
+  EXPECT_LT(utf16_offset(bytes, "z_def_first"), utf16_offset(bytes, "a_def_second"));
+  EXPECT_LT(utf16_offset(bytes, "z_face_first"), utf16_offset(bytes, "a_face_second"));
+  EXPECT_LT(utf16_offset(bytes, "z_circ_first"), utf16_offset(bytes, "a_circ_second"));
+  EXPECT_LT(utf16_offset(bytes, "z_nest_inst"), utf16_offset(bytes, "a_nest_inst"));
+  EXPECT_LT(utf16_offset(bytes, "z_nest_grp"), utf16_offset(bytes, "a_nest_grp"));
+  EXPECT_LT(utf16_offset(bytes, "z_grp_first"), utf16_offset(bytes, "m_grp_second"));
+  EXPECT_LT(utf16_offset(bytes, "m_grp_second"), utf16_offset(bytes, "a_grp_third"));
+  EXPECT_LT(utf16_offset(bytes, "z_inst_first"), utf16_offset(bytes, "dynamic_attributes"));
+  EXPECT_LT(utf16_offset(bytes, "dynamic_attributes"), utf16_offset(bytes, "a_inst_third"));
+
+  const SkpModel model = SkpFile::from_buffer(bytes).parse();
+  ASSERT_EQ(model.root().instances.size(), 2u);
+  const auto& grp_inst = model.root().instances[0];
+  EXPECT_EQ(grp_inst.attribute_dictionaries.at("m_grp_second").at("sku").text, "GRP-1");
+  EXPECT_DOUBLE_EQ(grp_inst.attribute_dictionaries.at("z_grp_first").at("depth").number, 15.5);
+  EXPECT_EQ(grp_inst.attribute_dictionaries.at("a_grp_third").at("guide").integer, 1);
+
+  const auto& root_inst = model.root().instances[1];
+  EXPECT_EQ(root_inst.properties.at("count"), "4");
+  EXPECT_EQ(root_inst.attribute_dictionaries.at("z_inst_first").at("part").text, "Stud");
+  EXPECT_EQ(root_inst.attribute_dictionaries.at("a_inst_third").at("guide").integer, 1);
+}
+
+TEST(Create, PassingBothAttributesAndAttributeDictsThrows) {
+  auto builder = create();
+  auto& chair = builder->add_component_definition("Chair");
+  chair.add_face({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}});
+  chair.close();
+
+  InstanceOptions bad_inst;
+  bad_inst.attributes["a"] = std::int32_t{1};
+  bad_inst.attribute_dicts = {{"b", {{"c", std::int32_t{2}}}}};
+  EXPECT_THROW(builder->add_instance(chair, bad_inst), SkpWriteError);
+
+  GroupOptions bad_grp;
+  bad_grp.attributes["a"] = std::int32_t{1};
+  bad_grp.attribute_dicts = {{"b", {{"c", std::int32_t{2}}}}};
+  EXPECT_THROW(builder->add_group(bad_grp), SkpWriteError);
+
+  GroupInstanceOptions bad_grp_inst;
+  bad_grp_inst.attributes["a"] = std::int32_t{1};
+  bad_grp_inst.attribute_dicts = {{"b", {{"c", std::int32_t{2}}}}};
+  EXPECT_THROW(builder->add_group_instance(chair, bad_grp_inst), SkpWriteError);
+
+  FaceOptions bad_face;
+  bad_face.attributes["a"] = std::int32_t{1};
+  bad_face.attribute_dicts = {{"b", {{"c", std::int32_t{2}}}}};
+  EXPECT_THROW(builder->add_face({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, bad_face), SkpWriteError);
+
+  CircleOptions bad_circle;
+  bad_circle.attributes["a"] = std::int32_t{1};
+  bad_circle.attribute_dicts = {{"b", {{"c", std::int32_t{2}}}}};
+  EXPECT_THROW(builder->add_circle({0, 0, 0}, {0, 0, 1}, 5.0, bad_circle), SkpWriteError);
+
+  DefinitionOptions bad_def;
+  bad_def.attributes["a"] = std::int32_t{1};
+  bad_def.attribute_dicts = {{"b", {{"c", std::int32_t{2}}}}};
+  EXPECT_THROW(builder->add_component_definition("Bad", bad_def), SkpWriteError);
+}
+
+TEST(Create, OpaqueTexturedMaterialUsesAlpha255AndSingleQuadCounter15) {
+  auto single = create();
+  single->add_face(square_pts());
+  const auto single_bytes = single->to_bytes();
+  ASSERT_GE(single_bytes.size(), 1995u);
+  std::uint64_t next_pid = 0;
+  for (int i = 0; i < 8; ++i)
+    next_pid |= static_cast<std::uint64_t>(single_bytes[1987 + i]) << (8 * i);
+  EXPECT_EQ(next_pid, 15u);
+
+  auto tmp_path = std::filesystem::temp_directory_path() / "openskp_create_test_alpha255.png";
+  {
+    std::ofstream f(tmp_path, std::ios::binary);
+    ByteBuffer png = fake_png_bytes();
+    f.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+  }
+  auto builder = create();
+  int brick = builder->add_texture_material("Brick", tmp_path);
+  FaceOptions opts;
+  opts.material = brick;
+  builder->add_face(square_pts(), opts);
+  const auto model = round_trip(*builder);
+  std::filesystem::remove(tmp_path);
+  ASSERT_EQ(model.materials.size(), 1u);
+  EXPECT_EQ(model.materials[0].color, (Color4{255, 255, 255, 255}));
+  EXPECT_FALSE(model.materials[0].colorized);
+}
+
+TEST(Create, InvalidAnnotationInputsLeaveLayerAndDefinitionUsable) {
+  auto builder = create();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+
+  EXPECT_THROW(builder->add_dimension({0, 0, 0}, {0, 0, 0}, 10.0), SkpWriteError);
+  EXPECT_THROW(builder->add_dimension({nan, 0, 0}, {10, 0, 0}, 10.0), SkpWriteError);
+  EXPECT_THROW(builder->add_dimension({0, 0, 0}, {10, 0, 0}, Point3{nan, 0, 0}), SkpWriteError);
+
+  TextOptions bad_screen;
+  bad_screen.screen_position = std::array<double, 2>{-0.1, 0.5};
+  EXPECT_THROW(builder->add_text("Bad screen", {0, 0, 0}, {1, 0, 0}, bad_screen), SkpWriteError);
+  EXPECT_THROW(builder->add_text("\xFF", {0, 0, 0}, {1, 0, 0}), SkpWriteError);
+  EXPECT_THROW(builder->add_text("\xED\xA0\x80", {0, 0, 0}, {1, 0, 0}), SkpWriteError);
+  EXPECT_THROW(builder->add_text("NaN", {nan, 0, 0}, {1, 0, 0}), SkpWriteError);
+  EXPECT_THROW(builder->add_text("Inf", {0, 0, 0}, {inf, 0, 0}), SkpWriteError);
+
+  const int after_layer = builder->add_layer("AfterReject");
+  auto& def = builder->add_component_definition("DefAfterReject");
+  EXPECT_THROW(def.add_text("\xFF", {0, 0, 0}, {1, 0, 0}), SkpWriteError);
+  TextOptions valid_opts;
+  valid_opts.layer = after_layer;
+  def.add_text("Nested valid", {0, 0, 0}, {1, 0, 0}, valid_opts);
+  def.close();
+  builder->add_instance(def);
+  builder->add_text("Valid", {0, 0, 0}, {1, 0, 0}, valid_opts);
+
+  const auto model = round_trip(*builder);
+  ASSERT_EQ(model.root().texts.size(), 1u);
+  EXPECT_EQ(model.root().texts[0].text, "Valid");
+  EXPECT_EQ(model.root().texts[0].layer, "AfterReject");
+  ASSERT_EQ(model.definitions.size(), 1u);
+  ASSERT_EQ(model.definitions.begin()->second.texts.size(), 1u);
+  EXPECT_EQ(model.definitions.begin()->second.texts[0].text, "Nested valid");
+}
+
+TEST(Create, FaceWithUvAndAttributesWritesDictionariesBeforeTextureCoords) {
+  auto png = write_fake_png("openskp_uv_and_attrs.png");
+  auto builder = create();
+  int tex = builder->add_texture_material("Brick", png);
+  FaceOptions opts;
+  opts.material = tex;
+  opts.front_uv = UvCorrespondence{
+      {Point3{0, 0, 0}, {0.0, 0.0}},
+      {Point3{50, 0, 0}, {1.0, 0.0}},
+      {Point3{0, 50, 0}, {0.0, 1.0}},
+  };
+  opts.attribute_dicts = {
+      {"attributes", {{"d", std::int32_t{1}}}},
+      {"second", {{"k", std::string{"v"}}}},
+  };
+  builder->add_face(square_pts(), opts);
+  ByteBuffer raw = builder->to_bytes();
+  std::filesystem::remove(png);
+
+  const std::uint8_t second_utf16[] = {'s', 0, 'e', 0, 'c', 0, 'o', 0, 'n', 0, 'd', 0};
+  const std::string ftc_ascii = "CFaceTextureCoords";
+  auto dict_it =
+      std::search(raw.begin(), raw.end(), std::begin(second_utf16), std::end(second_utf16));
+  auto ftc_it = std::search(raw.begin(), raw.end(), ftc_ascii.begin(), ftc_ascii.end());
+  ASSERT_NE(dict_it, raw.end());
+  ASSERT_NE(ftc_it, raw.end());
+  EXPECT_LT(dict_it, ftc_it);
+
+  const auto model = parse_skp(raw);
+  ASSERT_EQ(model.root().faces.size(), 1u);
+  const Face& f = model.root().faces.begin()->second;
+  EXPECT_TRUE(f.uv_transform.has_value());
+  EXPECT_EQ(f.attribute_dictionaries.at("attributes").at("d"), ParsedAttribute::from_integer(1));
+  EXPECT_EQ(f.attribute_dictionaries.at("second").at("k").text, "v");
+}
+
+TEST(Create, CirclePinsScaleByAppliedSizeMatchingFace) {
+  auto png = write_fake_png("openskp_circle_uv_scale.png");
+  auto builder = create();
+  int tex = builder->add_texture_material("Brick", png, 20.0, 10.0);
+  int back_tex = builder->add_texture_material("BackBrick", png, 8.0, 4.0);
+  const UvCorrespondence front_pins{
+      {Point3{0, 0, 0}, {0.0, 0.0}},
+      {Point3{50, 0, 0}, {1.0, 0.0}},
+      {Point3{0, 40, 0}, {0.0, 1.0}},
+  };
+  const UvCorrespondence back_pins{
+      {Point3{0, 0, 0}, {0.0, 0.0}},
+      {Point3{20, 0, 0}, {1.0, 0.0}},
+      {Point3{0, 16, 0}, {0.0, 1.0}},
+  };
+
+  auto& def = builder->add_component_definition("DiscDef");
+  FaceOptions fopts;
+  fopts.material = tex;
+  fopts.back_material = back_tex;
+  fopts.front_uv = front_pins;
+  fopts.back_uv = back_pins;
+  def.add_face(square_pts(), fopts);
+  CircleOptions copts;
+  copts.material = tex;
+  copts.back_material = back_tex;
+  copts.front_uv = front_pins;
+  copts.back_uv = back_pins;
+  def.add_circle({200, 0, 0}, {0, 0, 1}, 30.0, copts);
+  def.close();
+  builder->add_instance(def);
+
+  builder->add_face(square_pts(), fopts);
+  builder->add_circle({200, 0, 0}, {0, 0, 1}, 30.0, copts);
+
+  const SkpModel model = round_trip(*builder);
+  std::filesystem::remove(png);
+
+  auto check_owner = [](const Definition& owner) {
+    ASSERT_EQ(owner.faces.size(), 2u);
+    auto it = owner.faces.begin();
+    const Face& quad = it->second;
+    ++it;
+    const Face& disc = it->second;
+    ASSERT_TRUE(quad.uv_transform.has_value());
+    ASSERT_TRUE(disc.uv_transform.has_value());
+    expect_matrix(*disc.uv_transform, *quad.uv_transform);
+    ASSERT_TRUE(quad.uv_transform_back.has_value());
+    ASSERT_TRUE(disc.uv_transform_back.has_value());
+    expect_matrix(*disc.uv_transform_back, *quad.uv_transform_back);
+  };
+  check_owner(model.root());
+  ASSERT_EQ(model.definitions.size(), 1u);
+  check_owner(model.definitions.begin()->second);
+}
+
+TEST(Create, CurvesOverExistingAndRetracingEdgesOmitSharedEdges) {
+  const std::vector<Point3> sq = {{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}};
+
+  auto b1 = create();
+  b1->add_face(sq);
+  PolylineOptions closed_opts;
+  closed_opts.closed = true;
+  b1->add_polyline(sq, closed_opts);
+  const ByteBuffer raw1 = b1->to_bytes();
+  const std::string ccurve_ascii = "CCurve";
+  EXPECT_EQ(std::search(raw1.begin(), raw1.end(), ccurve_ascii.begin(), ccurve_ascii.end()),
+            raw1.end());
+  EXPECT_EQ(parse_skp(raw1).root().edges.size(), 4u);
+
+  auto b2 = create();
+  b2->add_face(sq);
+  b2->add_polyline({{20, -10, 0}, {20, 0, 0}, {10, 0, 0}, {10, 10, 0}, {20, 10, 0}, {20, 20, 0}});
+  b2->add_polyline({{0, 30, 0}, {10, 30, 0}, {0, 30, 0}, {10, 30, 0}});
+  const SkpModel m2 = round_trip(*b2);
+  EXPECT_EQ(m2.root().edges.size(), 9u);
+  std::set<EntityId> unique_curves;
+  std::size_t curved_edge_count = 0;
+  for (const auto& [id, edge] : m2.root().edges) {
+    (void)id;
+    if (edge.curve_id.has_value()) {
+      ++curved_edge_count;
+      unique_curves.insert(*edge.curve_id);
+    }
+  }
+  EXPECT_EQ(curved_edge_count, 4u);
+  EXPECT_EQ(unique_curves.size(), 2u);
+
+  auto b3 = create();
+  CircleOptions c8;
+  c8.num_segments = 8;
+  b3->add_circle({0, 0, 0}, {0, 0, 1}, 10.0, c8);
+  b3->add_circle({0, 0, 0}, {0, 0, 1}, 10.0, c8);
+  const SkpModel m3 = round_trip(*b3);
+  EXPECT_EQ(m3.root().edges.size(), 8u);
+  EXPECT_EQ(m3.root().arcs.size(), 1u);
+}
+
+TEST(Create, TextLeadersMatchSketchUpFixturesAndWriterStoresLeaderVector) {
+  for (const auto& [fixture_name, is_vff] : std::array<std::pair<const char*, bool>, 2>{
+           {{"sdk_text_leaders_2017.skp", false}, {"sdk_text_leaders_2021.skp", true}}}) {
+    SCOPED_TRACE(fixture_name);
+    const SkpModel model = SkpFile::open(test::fixture(fixture_name)).parse();
+    ASSERT_EQ(model.root().texts.size(), 6u);
+    const auto find_text = [&](const std::string& s) -> const TextEntity& {
+      for (const auto& t : model.root().texts)
+        if (t.text == s) return t;
+      ADD_FAILURE() << "missing text: " << s;
+      return model.root().texts.front();
+    };
+
+    const auto& fp = find_text("Free pushpin");
+    EXPECT_EQ(fp.point, (std::optional<Vec3>{Vec3{100.0, 50.0, 20.0}}));
+    EXPECT_EQ(fp.label_point, (std::optional<Vec3>{Vec3{130.0, 60.0, 45.0}}));
+    EXPECT_EQ(fp.leader_type, 2);
+    EXPECT_EQ(fp.arrow_type, 3);
+
+    const auto& fv = find_text("Free view");
+    EXPECT_EQ(fv.point, (std::optional<Vec3>{Vec3{30.0, -10.0, 5.0}}));
+    EXPECT_EQ(fv.label_point, (std::optional<Vec3>{Vec3{25.0, 18.0, 0.0}}));
+    EXPECT_EQ(fv.leader_type, 1);
+    EXPECT_EQ(fv.arrow_type, 1);
+
+    const auto& vp = find_text("Vertex pushpin");
+    EXPECT_EQ(vp.point, (std::optional<Vec3>{Vec3{20.0, 30.0, 0.0}}));
+    EXPECT_EQ(vp.label_point, (std::optional<Vec3>{Vec3{-12.0, 15.0, 22.0}}));
+    EXPECT_EQ(vp.leader_type, 2);
+    EXPECT_EQ(vp.arrow_type, 4);
+
+    const auto& vv = find_text("Vertex view");
+    EXPECT_EQ(vv.point, (std::optional<Vec3>{Vec3{20.0, 0.0, 0.0}}));
+    EXPECT_EQ(vv.label_point, (std::optional<Vec3>{Vec3{16.0, -9.0, 0.0}}));
+    EXPECT_EQ(vv.leader_type, 1);
+    EXPECT_EQ(vv.arrow_type, 2);
+
+    const auto& hid = find_text("Hidden leader");
+    EXPECT_EQ(hid.point, (std::optional<Vec3>{Vec3{40.0, 15.0, 8.0}}));
+    EXPECT_EQ(hid.label_point, (std::optional<Vec3>{Vec3{10.0, 20.0, 30.0}}));
+    EXPECT_EQ(hid.leader_type, 0);
+    EXPECT_EQ(hid.arrow_type, 3);
+
+    const auto& scr = find_text("Screen note");
+    if (is_vff) {
+      EXPECT_FALSE(scr.point.has_value());
+    } else {
+      EXPECT_EQ(scr.point, (std::optional<Vec3>{Vec3{0.0, 0.0, 0.0}}));
+    }
+    EXPECT_EQ(scr.label_point, (std::optional<Vec3>{Vec3{0.0, 0.0, 0.0}}));
+    EXPECT_EQ(scr.screen_position,
+              (std::optional<std::array<double, 2>>{std::array<double, 2>{0.25, 0.75}}));
+    EXPECT_EQ(scr.leader_type, 0);
+    EXPECT_EQ(scr.arrow_type, 0);
+  }
+
+  auto builder = create();
+  auto& sub = builder->add_component_definition("Sub");
+  sub.add_face({{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}});
+  sub.add_text("comp_pin", {5, 6, 7}, {-3, 4, 9});
+  sub.close();
+  InstanceOptions inst_opts;
+  inst_opts.translation = {50, 0, 0};
+  builder->add_instance(sub, inst_opts);
+  builder->add_face({{0, 0, 0}, {20, 0, 0}, {20, 20, 0}, {0, 20, 0}});
+  builder->add_text("pin", {100, 50, 20}, {130, 60, 45});
+  TextOptions view_opts;
+  view_opts.leader_type = 1;
+  view_opts.arrow_type = 1;
+  builder->add_text("view", {30, -10, 5}, {25, 18, 0}, view_opts);
+  TextOptions hid_opts;
+  hid_opts.display_leader = false;
+  builder->add_text("hidden_disp", {40, 15, 8}, {10, 20, 30}, hid_opts);
+
+  const SkpModel written = round_trip(*builder);
+  ASSERT_EQ(written.root().texts.size(), 3u);
+  EXPECT_EQ(written.root().texts[0].point, (std::optional<Vec3>{Vec3{100, 50, 20}}));
+  EXPECT_EQ(written.root().texts[0].label_point, (std::optional<Vec3>{Vec3{130, 60, 45}}));
+  EXPECT_EQ(written.root().texts[1].label_point, (std::optional<Vec3>{Vec3{25, 18, 0}}));
+  EXPECT_EQ(written.root().texts[1].leader_type, 1);
+  EXPECT_EQ(written.root().texts[2].label_point, (std::optional<Vec3>{Vec3{10, 20, 30}}));
+  EXPECT_FALSE(written.root().texts[2].display_leader);
+
+  const Definition* sub_def = nullptr;
+  for (const auto& [id, def] : written.definitions) {
+    (void)id;
+    if (def.name == "Sub") sub_def = &def;
+  }
+  ASSERT_NE(sub_def, nullptr);
+  ASSERT_EQ(sub_def->texts.size(), 1u);
+  EXPECT_EQ(sub_def->texts[0].point, (std::optional<Vec3>{Vec3{5, 6, 7}}));
+  EXPECT_EQ(sub_def->texts[0].label_point, (std::optional<Vec3>{Vec3{-3, 4, 9}}));
+
+  const auto tmp_path = std::filesystem::temp_directory_path() / "openskp_cpp_leader_test.skp";
+  builder->save(tmp_path);
+  try {
+    auto edited = open_existing(tmp_path);
+    edited.builder->add_text("after_edit", {100, 50, 20}, {130, 60, 45});
+    const SkpModel edited_model = round_trip(*edited.builder);
+    ASSERT_EQ(edited_model.root().texts.size(), 1u);
+    EXPECT_EQ(edited_model.root().texts[0].text, "after_edit");
+    EXPECT_EQ(edited_model.root().texts[0].point, (std::optional<Vec3>{Vec3{100, 50, 20}}));
+    EXPECT_EQ(edited_model.root().texts[0].label_point, (std::optional<Vec3>{Vec3{130, 60, 45}}));
+    EXPECT_EQ(to_cpp_code(edited_model).find("add_text"), std::string::npos);
+    std::filesystem::remove(tmp_path);
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+    throw;
+  }
+}
+
+TEST(Create, SetCameraPerspectiveAndOrthoRoundTrips) {
+  {
+    auto builder = create();
+    CameraOptions cam;
+    cam.eye = {120.0, -80.0, 60.0};
+    cam.target = {10.0, 20.0, 5.0};
+    cam.perspective = true;
+    cam.fov = 45.0;
+    builder->set_camera(cam);
+    builder->add_face(square_pts());
+
+    const SkpModel model = round_trip(*builder);
+    ASSERT_TRUE(model.camera.has_value());
+    EXPECT_FALSE(model.camera->parallel);
+    EXPECT_NEAR(model.camera->fov, 45.0, 1e-6);
+    for (std::size_t i = 0; i < 3; ++i) {
+      EXPECT_NEAR(model.camera->eye[i], cam.eye[i], 1e-6);
+      EXPECT_NEAR(model.camera->target[i], cam.target[i], 1e-6);
+    }
+  }
+  {
+    auto builder = create();
+    CameraOptions cam;
+    cam.eye = {0.0, 0.0, 500.0};
+    cam.target = {0.0, 0.0, 0.0};
+    cam.perspective = false;
+    cam.ortho_height = 240.0;
+    builder->set_camera(cam);
+    builder->add_face(square_pts());
+
+    const SkpModel model = round_trip(*builder);
+    ASSERT_TRUE(model.camera.has_value());
+    EXPECT_TRUE(model.camera->parallel);
+    EXPECT_NEAR(model.camera->ortho_height, 240.0, 1e-6);
+  }
+}
+
+TEST(Create, SetCameraRejectsInvalidInputs) {
+  auto builder = create();
+  CameraOptions bad_coincide;
+  bad_coincide.eye = {10.0, 10.0, 10.0};
+  bad_coincide.target = {10.0, 10.0, 10.0};
+  EXPECT_THROW(builder->set_camera(bad_coincide), SkpWriteError);
+
+  CameraOptions bad_fov;
+  bad_fov.fov = 180.0;
+  EXPECT_THROW(builder->set_camera(bad_fov), SkpWriteError);
+
+  CameraOptions bad_ortho;
+  bad_ortho.ortho_height = 0.0;
+  EXPECT_THROW(builder->set_camera(bad_ortho), SkpWriteError);
+
+  CameraOptions bad_up;
+  bad_up.eye = {0.0, 0.0, 100.0};
+  bad_up.target = {0.0, 0.0, 0.0};
+  bad_up.up = Point3{0.0, 0.0, 1.0};
+  EXPECT_THROW(builder->set_camera(bad_up), SkpWriteError);
+}
+
+TEST(Create, AddSceneRoundTripsCamerasAndHiddenLayers) {
+  auto builder = create();
+  const int walls = builder->add_layer("Walls");
+  const int roof = builder->add_layer("Roof");
+  FaceOptions fopts;
+  fopts.layer = walls;
+  builder->add_face(square_pts(), fopts);
+
+  SceneOptions s1;
+  s1.eye = {150.0, -120.0, 80.0};
+  s1.target = {50.0, 50.0, 0.0};
+  s1.perspective = true;
+  s1.fov = 50.0;
+  s1.hidden_layers = {roof};
+  builder->add_scene("Hero", s1);
+
+  SceneOptions s2;
+  s2.eye = {50.0, 50.0, 400.0};
+  s2.target = {50.0, 50.0, 0.0};
+  s2.perspective = false;
+  s2.ortho_height = 300.0;
+  s2.hidden_layers = {walls, roof};
+  builder->add_scene("Top Plan", s2);
+
+  const SkpModel model = round_trip(*builder);
+  ASSERT_EQ(model.pages.size(), 2u);
+
+  EXPECT_EQ(model.pages[0].name, "Hero");
+  EXPECT_FALSE(model.pages[0].parallel);
+  EXPECT_NEAR(model.pages[0].fov, 50.0, 1e-6);
+  ASSERT_TRUE(model.pages[0].eye.has_value());
+  ASSERT_TRUE(model.pages[0].target.has_value());
+  for (std::size_t i = 0; i < 3; ++i) {
+    EXPECT_NEAR((*model.pages[0].eye)[i], s1.eye[i], 1e-6);
+    EXPECT_NEAR((*model.pages[0].target)[i], s1.target[i], 1e-6);
+  }
+  ASSERT_EQ(model.pages[0].hidden_layers.size(), 1u);
+  EXPECT_EQ(model.pages[0].hidden_layers[0], "Roof");
+
+  EXPECT_EQ(model.pages[1].name, "Top Plan");
+  EXPECT_TRUE(model.pages[1].parallel);
+  EXPECT_NEAR(model.pages[1].ortho_height, 300.0, 1e-6);
+  ASSERT_EQ(model.pages[1].hidden_layers.size(), 2u);
+  EXPECT_EQ(model.pages[1].hidden_layers[0], "Walls");
+  EXPECT_EQ(model.pages[1].hidden_layers[1], "Roof");
+}
+
+TEST(Create, AddSceneRejectsInvalidNameDuplicateAndForeignLayer) {
+  auto builder = create();
+  const int red = builder->add_material("Red", Color3{255, 0, 0});
+  builder->add_face(square_pts());
+
+  EXPECT_THROW(builder->add_scene("", SceneOptions{}), SkpWriteError);
+  EXPECT_THROW(builder->add_scene(std::string(255, 'x'), SceneOptions{}), SkpWriteError);
+
+  SceneOptions zero_layer;
+  zero_layer.hidden_layers = {0};
+  EXPECT_THROW(builder->add_scene("ZeroLayer", zero_layer), SkpWriteError);
+
+  SceneOptions bad_layer;
+  bad_layer.hidden_layers = {red};
+  EXPECT_THROW(builder->add_scene("BadLayer", bad_layer), SkpWriteError);
+
+  builder->add_scene("View 1", SceneOptions{});
+  EXPECT_THROW(builder->add_scene("View 1", SceneOptions{}), SkpWriteError);
+}
+
+TEST(Create, TexturedMaterialAverageColorPngJpegAndTiffFallback) {
+  auto from_hex = [](const char* hex) -> ByteBuffer {
+    ByteBuffer out;
+    const std::size_t n = std::strlen(hex);
+    out.reserve(n / 2);
+    for (std::size_t i = 0; i + 1 < n; i += 2) {
+      auto nibble = [](char c) -> unsigned {
+        if (c >= '0' && c <= '9') return static_cast<unsigned>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<unsigned>(c - 'a' + 10);
+        return static_cast<unsigned>(c - 'A' + 10);
+      };
+      out.push_back(static_cast<std::uint8_t>((nibble(hex[i]) << 4) | nibble(hex[i + 1])));
+    }
+    return out;
+  };
+
+  const ByteBuffer png_frac = from_hex(
+      "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a73"
+      "0000001649444154789c63b863a3a1517187c1664bf0e7531a00273705e5b95b39c2"
+      "0000000049454e44ae426082");
+  const ByteBuffer png_rgba = from_hex(
+      "89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d24"
+      "0000001849444154789c633c91a2f19f8181818191e1d70910cd00002f850418ec31f950"
+      "0000000049454e44ae426082");
+  const ByteBuffer jpg_tile = from_hex(
+      "ffd8ffe000104a46494600010100000100010000ffdb004300020101010101020101010202020202040302020202"
+      "0504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb00"
+      "4301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+      "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080008001003011100021101031101ffc4001f000001"
+      "05"
+      "01010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d"
+      "01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a2526"
+      "2728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485"
+      "868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6"
+      "d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f010003010101010101010101000000000000"
+      "0102030405060708090a0bffc400b511000201020404030407050404000102770001020311040521310612415107"
+      "61711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a4344"
+      "45464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798"
+      "999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9"
+      "eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f27afe6b3fd483b0aff590ff009d73ffd9");
+  const ByteBuffer tif_solid = from_hex(
+      "49492a00080000000a00000104000100000002000000010104000100000002000000020103000300000086000000"
+      "03010300010000000100000006010300010000000200000011010400010000008c00000015010300010000000300"
+      "000016010400010000000200000017010400010000000c0000001c01030001000000010000000000000008000800"
+      "08003c8cd23c8cd23c8cd23c8cd2");
+
+  auto b = create();
+  const int m_frac = b->add_texture_material_bytes("PngFrac", png_frac);
+  const int m_rgba = b->add_texture_material_bytes("PngRgba", png_rgba);
+  const int m_jpg = b->add_texture_material_bytes("JpgTile", jpg_tile);
+  const int m_tif = b->add_texture_material_bytes("TifSolid", tif_solid);
+  const std::array<int, 4> mats{m_frac, m_rgba, m_jpg, m_tif};
+  for (std::size_t i = 0; i < mats.size(); ++i) {
+    const double x0 = static_cast<double>(i) * 20.0;
+    FaceOptions fo;
+    fo.material = mats[i];
+    b->add_face({{x0, 0, 0}, {x0 + 10.0, 0, 0}, {x0 + 10.0, 10.0, 0}}, fo);
+  }
+
+  const ByteBuffer raw = b->to_bytes();
+  const SkpModel parsed = SkpFile::from_buffer(raw).parse();
+  std::map<std::string, Color4> by_name;
+  for (const auto& m : parsed.materials) by_name[m.name] = m.color;
+  EXPECT_EQ(by_name.at("PngFrac"), (Color4{140, 140, 95, 255}));
+  EXPECT_EQ(by_name.at("PngRgba"), (Color4{100, 175, 120, 255}));
+  EXPECT_EQ(by_name.at("JpgTile"), (Color4{130, 100, 125, 255}));
+  EXPECT_EQ(by_name.at("TifSolid"), (Color4{255, 255, 255, 255}));
+
+  const ByteBuffer needle{100, 175, 120, 127, 0, 100, 175, 120, 255};
+  EXPECT_NE(std::search(raw.begin(), raw.end(), needle.begin(), needle.end()), raw.end());
+}
+
+TEST(Create, ComponentAndRootAnnotationsShareSingleSkFont) {
+  auto b = create();
+  auto& room = b->add_component_definition("Room");
+  room.add_face(square_pts());
+  DimensionOptions room_dim;
+  room_dim.text = "Stud A";
+  room.add_dimension({0.0, 0.0, 0.0}, {100.0, 0.0, 0.0}, Point3{0.0, -8.0, 0.0}, room_dim);
+  room.add_text("In definition", {0.0, 0.0, 0.0}, {15.0, 15.0, 15.0});
+  room.close();
+  b->add_instance(room);
+  b->add_face(square_pts());
+  DimensionOptions root_dim;
+  root_dim.text = "Wall A";
+  b->add_dimension({0.0, 0.0, 0.0}, {100.0, 0.0, 0.0}, Point3{0.0, -12.0, 0.0}, root_dim);
+  b->add_text("At root", {50.0, 50.0, 0.0});
+
+  const ByteBuffer raw = b->to_bytes();
+  const ByteBuffer verdana_utf16{'V', 0, 'e', 0, 'r', 0, 'd', 0, 'a', 0, 'n', 0, 'a', 0};
+  int verdana_count = 0;
+  for (auto it = raw.begin();;) {
+    it = std::search(it, raw.end(), verdana_utf16.begin(), verdana_utf16.end());
+    if (it == raw.end()) break;
+    ++verdana_count;
+    it += static_cast<std::ptrdiff_t>(verdana_utf16.size());
+  }
+  EXPECT_EQ(verdana_count, 3);
+
+  const SkpModel model = SkpFile::from_buffer(raw).parse();
+  const auto& room_def = model.definitions.at(room.slot());
+  ASSERT_EQ(room_def.dimensions.size(), 1u);
+  EXPECT_EQ(room_def.dimensions[0].text, "Stud A");
+  ASSERT_EQ(room_def.texts.size(), 1u);
+  EXPECT_EQ(room_def.texts[0].text, "In definition");
+  ASSERT_EQ(model.root().dimensions.size(), 1u);
+  EXPECT_EQ(model.root().dimensions[0].text, "Wall A");
+  ASSERT_EQ(model.root().texts.size(), 1u);
+  EXPECT_EQ(model.root().texts[0].text, "At root");
 }
 
 }  // namespace

@@ -16,34 +16,38 @@ namespace OpenSkp
     //
     // The scene list sits in the document tail as a u32 count right before the first record (which
     // declares the CViewPage class), then one record per scene, then a ref to the selected scene. A
-    // record is: the class tag | a null attribute ref | (schema 13+, SketchUp 2016+, only) a pid |
+    // record is: the class tag | a null attribute ref | (schema 13+, SketchUp 2017+) a pid |
     // name | description | u32 capture flags | the camera (CCamera, or null) | the thumbnail (CDib,
     // or null) | (schema 13) a byte | then one section per capture flag that is set:
     //
     //   0x02 style       the rendering options (length by file version, see RenderingOptionsLen)
     //                    + a CSkpStyle ref or object
-    //   0x04 shadows     2 bytes (schema 13+: 3) + the shadow info
-    //   0x08 axes        (schema 13+: a flag byte +) 110 bytes
-    //   0x10 hidden      a byte, u32 n, n entity refs
+    //   0x04 shadows     2 bytes (2017+: 3) + the shadow info
+    //   0x08 axes        (2017+: a pid byte +) 108 bytes + a closing byte
+    //   0x10 hidden      u32 n, n entity refs
     //   0x20 layers      u32 n, n refs to the layers (tags) the scene hides
     //   0x40 sections    u32 n, n section-plane refs
     //
     // | 22 bytes (transition and delay time, flags) | u32 n + an n-byte PNG.
     //
-    // Schema 15 (a file saved through the C API as 2017 to 2020) differs: flag 0x01 is the camera,
-    // which is only there when the flag is set, with no CDib tag, no byte after it and no
-    // thumbnail; the rendering options are 3 bytes longer; the style options have two more value
-    // types (3: 2 bytes, 5: 4 bytes); and the trailer is 21 bytes with no PNG after it.
+    // Schema 15 (a file saved through the C API as 2015 to 2020; persistent ids start at 2017)
+    // differs: flag 0x01 is the camera, which is only there when the flag is set, with no CDib
+    // tag, no byte after it and no thumbnail; the rendering options are 2 bytes longer (3 in
+    // 2017+); the style options have two more value types (3: 2 bytes, 5: 4 bytes); and the trailer
+    // is 21 bytes with no PNG after it.
     //
-    // A record this reader can't fully read, or flags outside 0x1FF, make ReadPageList give up (it
-    // returns null). Python then falls back to a narrow scan of the file tail that finds scene names
-    // and hidden layers only; that fallback is not ported, so these readers return no scenes there.
+    // Bit 0x200 (SUSceneSetUseEnvironment, added in SketchUp 2025) adds no section in classic
+    // CViewPage records (#836). A record this reader can't fully read, or flags outside 0x3FF, make
+    // ReadPageList give up (it returns null). ParseLegacy then falls back to ScanPages, which finds
+    // scene names and hidden layers only - the same order as Python.
     internal static class LegacyPages
     {
-        private const uint KnownFlags = 0x1FF;
-        private const int AxesLen = 110;
+        private const uint KnownFlags = 0x3FF;
+        private const uint HiddenLayersBit = 0x20;
+        private static readonly byte[] StrMarker = { 0xFF, 0xFE, 0xFF };
+        private const int AxesLen = 108;
         private const int TrailerLen = 22;
-        private const int ShadowInfoFixedLen = 60; // after the city and country strings
+        private const int ShadowInfoFixedLen = 62; // after the city and country strings
 
         // The rendering options' length by SketchUp major version, measured on the model-level copy
         // of the same block in every fixture from 2014 to 2020 (and in the 2020 scene); other
@@ -122,15 +126,20 @@ namespace OpenSkp
         /// carry the same slot, which catches a record read from the wrong offset early.</summary>
         private sealed class Classes
         {
+            public ulong Used;
+
             // CCamera and CDib are declared in the document prefix; the scene records only refer to
             // them, at the schemas every v6+ file uses.
             private readonly Dictionary<string, int> _schema = new Dictionary<string, int> { ["CCamera"] = 5, ["CDib"] = 3 };
             private readonly Dictionary<string, uint> _slot = new Dictionary<string, uint>();
 
+            public bool TryGetSlot(string name, out uint slot) => _slot.TryGetValue(name, out slot);
+
             /// <summary>After a Decl or Class tag: the declaration's header (if any); returns the
             /// schema the object was written with.</summary>
             public int Object(LR r, TagKind kind, uint slot, string name)
             {
+                Used += kind == TagKind.Decl ? 2UL : 1UL;
                 if (kind == TagKind.Decl)
                 {
                     int schema = r.U16();
@@ -179,13 +188,13 @@ namespace OpenSkp
             page.OrthoHeight = orthoHeight;
         }
 
-        /// <summary>A CSkpStyle object's body: no attributes, a pid (schema 2+), GUID, a string,
-        /// u32, name, description, then its options - each a u32 key and a u32 count of (u32 type,
-        /// value) pairs.</summary>
-        private static void SkipStyle(LR r, int schema)
+        /// <summary>A CSkpStyle object's body: no attributes, a pid (schema 2+ in 2017+), GUID, a
+        /// string, u32, name, description, then its options - each a u32 key and a u32 count of
+        /// (u32 type, value) pairs.</summary>
+        private static void SkipStyle(LR r, int schema, bool hasPid)
         {
             if (r.U16() != 0) throw new LegacyParseError($"style with attributes {r.Ctx()}");
-            if (schema >= 2) SkipPid(r);
+            if (schema >= 2 && hasPid) SkipPid(r);
             r.Raw(16);
             r.Utf16();
             r.U32();
@@ -223,7 +232,19 @@ namespace OpenSkp
             return refs;
         }
 
-        private static RawPage ReadRecord(Archive ar, LR r, Classes classes)
+        private readonly struct PageLayout
+        {
+            public readonly bool Pid;
+            public readonly bool Compact;
+
+            public PageLayout(bool pid, bool compact)
+            {
+                Pid = pid;
+                Compact = compact;
+            }
+        }
+
+        private static RawPage ReadRecord(Archive ar, LR r, Classes classes, PageLayout? forced = null)
         {
             var (kind, slot) = ReadTag(r);
             if (kind != TagKind.Decl && kind != TagKind.Class)
@@ -232,15 +253,18 @@ namespace OpenSkp
             }
             int schema = classes.Object(r, kind, slot, "CViewPage");
             if (r.U16() != 0) throw new LegacyParseError($"scene with attributes {r.Ctx()}");
-            if (schema >= 13) SkipPid(r);
+            var layout = forced ?? new PageLayout(schema >= 13 && ar.Ver >= 17, schema >= 15);
+            bool hasPid = layout.Pid;
+            if (hasPid) SkipPid(r);
             var page = new RawPage { Name = r.Utf16() };
             r.Utf16(); // description
             uint flags = r.U32();
+            page.CaptureFlags = flags;
             if ((flags & ~KnownFlags) != 0)
             {
                 throw new LegacyParseError($"scene capture flags 0x{flags:x} {r.Ctx()}");
             }
-            if (schema >= 15)
+            if (layout.Compact)
             {
                 // saved through SketchUp's C API: the camera is there when its flag is, and there
                 // is no thumbnail
@@ -277,31 +301,27 @@ namespace OpenSkp
                 {
                     throw new LegacyParseError($"rendering options of a v{ar.Ver} scene");
                 }
-                r.Raw(baseLen + (schema >= 15 ? 3 : 0));
+                r.Raw(baseLen + (layout.Compact ? (hasPid ? 3 : 2) : 0));
                 (kind, slot) = ReadTag(r);
                 if (kind == TagKind.Decl || kind == TagKind.Class)
                 {
-                    SkipStyle(r, classes.Object(r, kind, slot, "CSkpStyle"));
+                    SkipStyle(r, classes.Object(r, kind, slot, "CSkpStyle"), hasPid);
                 }
             }
             if ((flags & 0x04) != 0)
             {
-                r.Raw(schema >= 13 ? 3 : 2);
+                r.Raw(hasPid ? 3 : 2);
                 r.U32(); // time
                 r.U8();
                 r.Utf16(); // city
                 r.Utf16(); // country
                 r.Raw(ShadowInfoFixedLen);
             }
-            if ((flags & 0x08) != 0) r.Raw(AxesLen + (schema >= 13 ? 1 : 0));
-            if ((flags & 0x10) != 0)
-            {
-                r.U8();
-                ReadRefs(r, r.U32());
-            }
+            if ((flags & 0x08) != 0) r.Raw(AxesLen + 1 + (hasPid ? 1 : 0));
+            if ((flags & 0x10) != 0) page.HiddenEntityIds = ReadRefs(r, r.U32());
             if ((flags & 0x20) != 0) page.HiddenLayerIds = ReadRefs(r, r.U32());
             if ((flags & 0x40) != 0) ReadRefs(r, r.U32());
-            if (schema >= 15)
+            if (layout.Compact)
             {
                 r.Raw(TrailerLen - 1);
                 return page;
@@ -327,31 +347,192 @@ namespace OpenSkp
                 // a scene list in a schema this reader doesn't know
                 return LegacyBytes.FindBytes(data, ClassName, ar.R.Pos, data.Length) >= 0 ? null : new List<RawPage>();
             }
-            try
+            if (start < 4) return null;
+            var layouts = new PageLayout?[]
             {
-                uint count = BitConverter.ToUInt32(data, start - 4);
-                if (count < 1 || count > 10000) throw new LegacyParseError($"implausible scene count {count}");
-                var r = new LR(data, start);
-                var classes = new Classes();
-                var pages = new List<RawPage>();
-                for (uint i = 0; i < count; i++) pages.Add(ReadRecord(ar, r, classes));
-                // the list ends with a ref to the selected scene (or a null ref)
-                var (kind, _) = ReadTag(r);
-                if (kind != TagKind.Obj && kind != TagKind.Null)
-                {
-                    throw new LegacyParseError($"no selected-scene ref after the scenes {r.Ctx()}");
-                }
-                foreach (var page in pages)
-                {
-                    page.HiddenLayerIds = page.HiddenLayerIds.FindAll(id =>
-                        ar.Slots.TryGetValue((int)id, out var ent) && ent.Kind == "obj" && ent.Name == "CLayer");
-                }
-                return pages;
-            }
-            catch (Exception e) when (e is LegacyParseError || e is ArgumentException || e is IndexOutOfRangeException)
+                null,
+                new PageLayout(true, true),
+                new PageLayout(true, false),
+                new PageLayout(false, true),
+                new PageLayout(false, false),
+            };
+            foreach (var layout in layouts)
             {
-                return null;
+                try
+                {
+                    uint count = Tlv.ReadU32(data, start - 4);
+                    if (count < 1 || count > 10000) throw new LegacyParseError($"implausible scene count {count}");
+                    var r = new LR(data, start);
+                    var classes = new Classes();
+                    var pages = new List<RawPage>();
+                    var numbers = new List<ulong>();
+                    for (uint i = 0; i < count; i++)
+                    {
+                        numbers.Add(classes.Used + (i == 0 ? 1UL : 0UL));
+                        pages.Add(ReadRecord(ar, r, classes, layout));
+                    }
+                    // the list ends with a ref to the selected scene (or a null ref)
+                    var (kind, selV) = ReadTag(r);
+                    if (kind != TagKind.Obj && kind != TagKind.Null)
+                    {
+                        throw new LegacyParseError($"no selected-scene ref after the scenes {r.Ctx()}");
+                    }
+                    foreach (var page in pages)
+                    {
+                        var kept = page.HiddenLayerIds.FindAll(id =>
+                            ar.Slots.TryGetValue((int)id, out var ent) && ent.Kind == "obj" && ent.Name == "CLayer");
+                        if (layout.HasValue && kept.Count != page.HiddenLayerIds.Count)
+                        {
+                            throw new LegacyParseError("hidden layer that is no layer");
+                        }
+                        page.HiddenLayerIds = kept;
+                        var pids = new List<long>();
+                        foreach (var id in page.HiddenEntityIds)
+                        {
+                            var pid = ar.ResolveEntityPid((int)id);
+                            if (pid.HasValue) pids.Add(pid.Value);
+                        }
+                        page.HiddenEntityIds = pids;
+                    }
+                    if (kind == TagKind.Obj)
+                    {
+                        if (count == 1)
+                        {
+                            pages[0].Selected = true;
+                        }
+                        else if (classes.TryGetSlot("CViewPage", out uint declared))
+                        {
+                            for (int i = 0; i < (int)count; i++)
+                            {
+                                pages[i].Selected = declared + numbers[i] == selV;
+                            }
+                        }
+                    }
+                    return pages;
+                }
+                catch (Exception e) when (e is LegacyParseError || e is ArgumentException || e is IndexOutOfRangeException)
+                {
+                }
             }
+            return null;
+        }
+
+        private static void SkipTypedRef(Archive ar, LR r, string clsName, Action<Archive, LR> readerFn)
+        {
+            ushort tag = r.PeekU16();
+            if (tag == 0)
+            {
+                r.U16();
+                return;
+            }
+            if (tag == 0xFFFF)
+            {
+                r.U16();
+                int schema = r.U16();
+                int namelen = r.U16();
+                if (namelen > 40) throw new LegacyParseError("implausible class name length");
+                byte[] rawName = r.Raw(namelen);
+                for (int i = 0; i < rawName.Length; i++)
+                {
+                    if (rawName[i] >= 0x80) throw new LegacyParseError("non-ASCII class name");
+                }
+                string name = Encoding.ASCII.GetString(rawName);
+                if (name != clsName) throw new LegacyParseError($"expected {clsName} decl, got {name}");
+                if (!ar.ClassSlot.ContainsKey(clsName))
+                {
+                    ar.ClassSlot[clsName] = ar.Alloc(new SlotEntry { Kind = "class", Name = clsName, Value = schema });
+                }
+                readerFn(ar, r);
+                return;
+            }
+            if ((tag & 0x8000) != 0)
+            {
+                int cslot = tag & 0x7FFF;
+                if (!ar.Slots.TryGetValue(cslot, out var ent))
+                {
+                    ent = new SlotEntry { Kind = "class", Name = clsName, Value = null };
+                    ar.Slots[cslot] = ent;
+                }
+                if (!(ent.Kind == "class" && ent.Name == clsName))
+                {
+                    throw new LegacyParseError($"unexpected {clsName} class-ref");
+                }
+                r.U16();
+                readerFn(ar, r);
+                return;
+            }
+            r.U16(); // plain back-ref - the referenced value isn't needed here
+        }
+
+        /// <summary>Best-effort scan for CViewPage (scene) records in the file tail: name + hidden-layer
+        /// slot ids only, for the narrow flag combinations this reader understands (0xC00, 0xC20),
+        /// mirroring Python's legacy._scan_pages.</summary>
+        public static List<RawPage> ScanPages(byte[] data, Archive ar)
+        {
+            var pages = new List<RawPage>();
+            int pos = ar.R.Pos;
+            int n = data.Length;
+            while (true)
+            {
+                int idx = LegacyBytes.FindBytes(data, StrMarker, pos, n);
+                if (idx < 0) break;
+                pos = idx + 1;
+                int nlenPos = idx + 3;
+                if (nlenPos >= n) break;
+                byte nlen = data[nlenPos];
+                if (nlen == 0 || nlen > 40) continue;
+                int nameStart = nlenPos + 1;
+                int nameEnd = nameStart + 2 * nlen;
+                if (nameEnd + 7 > n) continue;
+                if (data[nameEnd] != 0xFF || data[nameEnd + 1] != 0xFE
+                    || data[nameEnd + 2] != 0xFF || data[nameEnd + 3] != 0)
+                {
+                    continue; // second name must be empty
+                }
+                int flagsPos = nameEnd + 4;
+                uint flags = BitConverter.ToUInt32(data, flagsPos);
+                if (flags != 0xC00u && flags != 0xC20u) continue;
+                string name = Encoding.Unicode.GetString(data, nameStart, nameEnd - nameStart);
+                var hiddenIds = new List<long>();
+                try
+                {
+                    var r = new LR(data, flagsPos + 4);
+                    SkipTypedRef(ar, r, "CCamera", (a, rr) => LegacyReaders.ReadCamera(a, rr));
+                    SkipTypedRef(ar, r, "CDib", (a, rr) => LegacyReaders.ReadDib(a, rr));
+                    if ((flags & HiddenLayersBit) != 0)
+                    {
+                        while (true)
+                        {
+                            int save = r.Pos;
+                            ushort v = r.U16();
+                            if (ar.Slots.TryGetValue(v, out var ent) && ent.Kind == "obj" && ent.Name == "CLayer")
+                            {
+                                hiddenIds.Add(v);
+                            }
+                            else
+                            {
+                                r.Pos = save;
+                                break;
+                            }
+                        }
+                        if (r.U32() != 1u)
+                        {
+                            throw new LegacyParseError("unexpected hidden-layers marker");
+                        }
+                    }
+                }
+                catch (Exception e) when (e is LegacyParseError || e is ArgumentException || e is IndexOutOfRangeException)
+                {
+                    continue;
+                }
+                pages.Add(new RawPage
+                {
+                    Name = name,
+                    HiddenLayerIds = hiddenIds,
+                    CaptureFlags = (flags & ~KnownFlags) != 0 ? (uint?)null : flags,
+                });
+            }
+            return pages;
         }
     }
 }

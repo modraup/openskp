@@ -56,6 +56,7 @@ struct RawFace {
   bool casts_shadows{true};
   bool receives_shadows{true};
   ParsedAttrDictionaries attribute_dictionaries;
+  OrderedAttributeDictList typed_attribute_dictionaries;
 };
 
 struct RawInstance {
@@ -80,6 +81,8 @@ struct RawInstance {
   bool locked{};
   bool casts_shadows{true};
   bool receives_shadows{true};
+  bool is_group{};
+  OrderedAttributeDictList typed_attribute_dictionaries;
 };
 
 // The analytic frame of a Curve that is one arc: the points
@@ -102,7 +105,22 @@ struct GeometryBuilder {
   // Curve id -> its analytic arc, for the curves that are arcs.
   std::map<EntityId, RawArcFrame> arc_curves;
   std::map<EntityId, RawFace> faces;
+  // Face entity ids in the order they were first encountered in the source
+  // file (VFF TLV order or classic entity order). `faces` above is a std::map
+  // (sorted by EntityId), so `build_local_face_groups` iterates this vector
+  // instead to match Python's insertion-ordered dict.
+  std::vector<EntityId> face_order;
   std::vector<RawInstance> instances;
+
+  void add_face(EntityId id, RawFace face) {
+    auto [it, inserted] = faces.try_emplace(id, std::move(face));
+    if (inserted) {
+      face_order.push_back(id);
+    } else {
+      it->second = std::move(face);
+    }
+  }
+
   std::vector<SectionPlane> section_planes;
   std::vector<TextEntity> texts;
   std::vector<Dimension> dimensions;
@@ -110,6 +128,8 @@ struct GeometryBuilder {
   std::vector<ConstructionPoint> construction_points;
   std::map<EntityId, std::uint64_t> persistent_ids;
   std::map<EntityId, ParsedAttrDictionaries> edge_dictionaries;
+  // Edge id -> layer entity id (VFF D207) or legacy layer id, as text until resolved to a name.
+  std::map<EntityId, std::string> edge_layers;
 };
 
 struct RawDefinition {
@@ -122,6 +142,7 @@ struct RawDefinition {
   bool is_group{};
   GeometryBuilder builder;
   ParsedAttrDictionaries parsed_dictionaries;
+  OrderedAttributeDictList typed_attribute_dictionaries;
   std::uint64_t native_pid{};
   std::string description;
   std::string path;
@@ -137,6 +158,7 @@ struct RawTexture {
   double x_scale{};
   double y_scale{};
   std::optional<ByteBuffer> data;
+  std::optional<Color4> avg_color;
 };
 
 struct RawMaterial {
@@ -150,6 +172,8 @@ struct RawMaterial {
   int colorize_type{};
   std::optional<RawTexture> texture;
   std::uint64_t native_pid{};
+  ParsedAttrDictionaries attribute_dictionaries;
+  OrderedAttributeDictList typed_attribute_dictionaries;
 };
 
 struct RawStyle {
@@ -174,7 +198,10 @@ struct RawPage {
   bool parallel{};
   double ortho_height{};
   std::vector<EntityId> hidden_layer_ids;
+  // persistent ids (VFF: as stored; legacy: archive slots until read_page_list resolves them)
+  std::vector<EntityId> hidden_entity_ids;
   bool selected{};
+  std::optional<std::uint32_t> capture_flags;
 };
 
 struct RawDimension {
@@ -185,16 +212,24 @@ struct RawDimension {
   std::optional<Vec3> normal;
   std::optional<Vec3> offset_vector;
   std::string layer;
+  std::optional<EntityId> material_id;
   bool hidden{};
   std::string text;
   std::uint64_t native_pid{};
+  int axis{};
+  std::optional<Vec3> axis_direction;
 };
+
+// Unit direction an axis-constrained linear dimension measures along: the frame X axis (1) or
+// the plane Y axis, normal x X (2). Unset for other modes or a degenerate frame.
+std::optional<Vec3> dimension_axis_direction(std::uint32_t axis, const Vec3& normal, const Vec3& x);
 
 struct RawParsed {
   std::string version{"unknown"};
   // The model's unit-system string (e.g. "Millimeter"), read from
   // meta/meta.dat. Unset for legacy files or when the tag isn't found.
   std::optional<std::string> units;
+  std::optional<UnitsOptions> units_options;
   std::map<std::string, Color3> layer_colors;
   // Layer names in the order they were first encountered in the source
   // file (material.xml archive-entry order for VFF, slot-scan order for
@@ -214,20 +249,26 @@ struct RawParsed {
   std::map<EntityId, std::string> layer_id_to_name;
   std::vector<RawPage> pages;
   std::optional<ViewCamera> camera;
+  // See SkpModel::unread_root_entities.
+  std::size_t unread_root_entities{};
   std::vector<RawDimension> dimensions;
   std::map<EntityId, std::string> material_id_to_name;
   std::map<std::string, std::shared_ptr<RawMaterial>> materials;
   std::map<std::string, std::shared_ptr<RawMaterial>> materials_by_folder;
   std::vector<RawStyle> styles;
+  std::optional<std::pair<Color3, Color3>> face_colors;
+  bool color_by_tag{false};
   std::map<EntityId, RawDefinition> definitions;
   RawDefinition root{"ROOT", "ROOT_MODEL"};
   // Dictionaries attached to the model entity itself (F601 -> 8813 -> D007
   // -> DC05), not to anything placed in it.
   ParsedAttrDictionaries model_attribute_dicts;
+  OrderedAttributeDictList model_typed_attribute_dicts;
   std::map<std::string, std::uint64_t> layer_persistent_ids;
   std::map<std::string, std::set<std::uint64_t>> layer_persistent_id_aliases;
   std::map<std::string, std::string> layer_line_styles;
   std::map<std::string, ParsedAttrDictionaries> layer_parsed_dictionaries;
+  std::map<std::string, OrderedAttributeDictList> layer_typed_dictionaries;
 };
 
 std::uint16_t read_u16(const ByteBuffer&, std::size_t);
@@ -314,21 +355,54 @@ RawParsed parse_legacy(const ByteBuffer&, const ParseOptions&);
 // one - two same-named types in nested scopes are different types in
 // C++, so this can't be split into "forward-declared here, defined
 // there" without every V-typed field silently binding to the wrong one.
+struct LegacyFaceAnchor {
+  std::uint64_t face{};
+  std::vector<std::uint64_t> path;
+  Vec3 params{};
+};
+
+// An instance on the path a classic annotation reaches its anchor through:
+// `walker` when `slot` is already the walker's (an instance the annotation
+// wrote in full), else a FILE store-map index, which can point forward and is
+// translated through the burn bands once the whole archive is read.
+struct LegacyPathEntry {
+  std::uint64_t slot{};
+  bool walker{};
+};
+
+// One attached connection of a classic CDimensionLinear: the target entity
+// (vertex, edge, construction point/line, or face), its connection kind/params,
+// and the instance path from the dimension's owner down to the target.
+struct LegacyDimConnection {
+  std::uint32_t kind{};
+  LegacyPathEntry target{};
+  std::vector<LegacyPathEntry> path;
+  Vec3 params{};
+};
+
 struct LegacyDimension {
   Dimension geometry;
   std::optional<std::uint64_t> connect1;
   std::optional<std::uint64_t> connect2;
+  std::optional<LegacyDimConnection> connection1;
+  std::optional<LegacyDimConnection> connection2;
 };
 
+// A classic text label. One attached to a vertex stores no point: `vertex` is
+// the vertex and `vertex_path` the instances it is reached through, outermost
+// first (empty when the vertex is in the label's own entity list).
 struct LegacyText {
   TextEntity geometry;
   std::optional<std::uint64_t> vertex;
+  std::vector<LegacyPathEntry> vertex_path;
+  std::optional<LegacyFaceAnchor> face_anchor;
 };
 
 struct V {
   std::string k;
   std::string name;
   std::string label;
+  std::string line_style;
   std::string text;
   // Allocate annotation geometry only for dimensions, not for every mesh vertex.
   std::shared_ptr<LegacyDimension> dimension;
@@ -363,8 +437,9 @@ struct V {
   // archive), so 0 can't double as a sentinel for "absent."
   std::optional<std::uint64_t> attrs;
   // Only populated for "dict" (CAttributeNamed) entities: this
-  // dictionary's own key/value pairs, already typed (see Archive::typed()).
+  // dictionary's own key/value pairs, already typed (see Archive::typed_pair()).
   ParsedAttrDict entries;
+  std::vector<OrderedAttributeEntry> typed_entries;
   std::uint64_t tex_dib{};
   // SketchUp 3: the texture image sits inline (bytes in `blob`), no store slot.
   bool inline_tex{};
@@ -466,12 +541,19 @@ void collect_layers(const std::vector<TlvNode>&, std::map<EntityId, std::string>
                     std::map<std::string, bool>&);
 void collect_line_styles(const std::vector<TlvNode>&, std::map<EntityId, std::string>&);
 void collect_layers(const std::vector<TlvNode>&, std::map<EntityId, std::string>&,
-                    std::map<std::string, bool>&, std::map<std::string, EntityId>&);
+                    std::map<std::string, bool>&, std::map<std::string, EntityId>&,
+                    std::map<std::string, std::string>* = nullptr);
 void assign_vff_sections(const ByteBuffer&, const std::vector<TlvHeader>&, RawParsed&);
 void collect_material_ids(const std::vector<TlvNode>&, std::map<EntityId, std::string>&);
 void collect_definitions(const std::vector<TlvNode>&, std::map<EntityId, RawDefinition>&);
 void collect_model_attribute_dictionaries(const TlvNode&, ParsedAttrDictionaries&);
 SkpModel build_model(RawParsed&&, const ParseOptions& = {});
+std::vector<Page> build_pages(const RawParsed&);
+bool is_generic_definition_name(const std::string& name);
+bool omitted_from_scene(const std::string& dict_name);
+bool is_non_zero_origin(const std::array<double, 3>& origin);
+std::array<double, 3> compute_mesh_origin_from_bounds(double min_x, double max_x, double min_y,
+                                                      double max_y, double min_z, double max_z);
 Scene build_scene_raw(RawParsed&&, const ParseOptions&);
 InstancedScene build_instanced_scene_raw(RawParsed&&, const ParseOptions&);
 std::vector<double> fold_scale(const std::vector<double>&);
@@ -479,13 +561,16 @@ std::array<double, 3> transform_point(const std::vector<double>&, const std::arr
 std::array<double, 3> transform_normal(const std::vector<double>&, const std::array<double, 3>&);
 double transform_determinant(const std::vector<double>&);
 std::vector<double> multiply_matrices(const std::vector<double>&, const std::vector<double>&);
+inline constexpr std::size_t max_expanded_instances = 50'000'000;
+
 void scan_vertex_positions(const TlvNode&, std::map<std::string, Vec3>&);
 void scan_instance_transforms(const TlvNode&, std::map<std::string, std::vector<double>>&);
-void assign_vff_annotations(const ByteBuffer&, const std::vector<TlvHeader>&,
-                            const std::map<std::string, Vec3>&,
-                            const std::map<std::string, std::vector<double>>&, RawParsed&);
-void compose_instance_world(const RawDefinition&, const std::map<EntityId, RawDefinition>&,
-                            std::map<std::string, std::vector<double>>&);
+std::size_t assign_vff_annotations(const ByteBuffer&, const std::vector<TlvHeader>&,
+                                   const std::map<std::string, Vec3>&, RawParsed&,
+                                   std::size_t max_visits = max_expanded_instances);
+std::size_t compose_instance_world(const RawDefinition&, const std::map<EntityId, RawDefinition>&,
+                                   std::map<std::string, std::vector<double>>&,
+                                   std::size_t max_visits = max_expanded_instances);
 std::vector<RawDimension> parse_dimensions(const ByteBuffer&, const std::map<std::string, Vec3>&,
                                            const std::map<std::string, std::vector<double>>&);
 const TlvNode* find_page_node(const TlvNode&);

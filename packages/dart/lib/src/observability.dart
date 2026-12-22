@@ -8,10 +8,13 @@
 /// no options, nothing is called.
 library;
 
-/// Mirrors the Python port's logging.DEBUG/logging.INFO split: "debug" for
-/// fine-grained per-record/per-instance detail, "info" for start/complete
-/// summaries.
-enum SkpLogLevel { debug, info }
+import 'glb_textures.dart' show SkpImageCodec;
+
+/// Mirrors the Python port's logging.DEBUG/logging.INFO/logging.WARNING
+/// split: "debug" for fine-grained per-record/per-instance detail, "info" for
+/// start/complete summaries, and "warning" for non-fatal partial-read or
+/// export warnings.
+enum SkpLogLevel { debug, info, warning }
 
 /// One progress update during a long parse/scene-bake walk.
 class ParseProgress {
@@ -39,7 +42,48 @@ class ParseOptions {
   /// Called for start/stage/completion messages.
   final void Function(SkpLogLevel level, String message)? onLog;
 
-  const ParseOptions({this.onProgress, this.onLog});
+  /// Colour of a face side with no paint on it or on any enclosing instance
+  /// when building a scene: `'style'` (default) uses the model's front and
+  /// back face colours (`SkpModel.faceFrontColor` / `faceBackColor`), while
+  /// `'tag'` uses the colour of the face's tag as one double-sided primitive.
+  final String unpaintedFaces;
+
+  /// Bake loose edges (edges no face uses) into `Scene.curveSets` and
+  /// `InstancedScene.curveResources`. Defaults to `true`; pass `false` to skip
+  /// loose-edge chaining and arc solving.
+  final bool includeCurveSets;
+
+  /// Keep a texture that is not PNG or JPEG in `Scene.textures` and
+  /// `InstancedScene.textures` in its own format (`image/tiff`, `image/gif`,
+  /// `image/bmp`, `image/x-tga`, `image/webp`, `image/vnd.adobe.photoshop`,
+  /// `image/vnd.ms-dds`, `image/jp2`) instead of leaving it out with a
+  /// warning. Off by default because glTF carries only PNG and JPEG.
+  final bool originalTextures;
+
+  /// Also emit faces, loose edges, and (in `SkpFile.buildScene`)
+  /// group/component placements carrying SketchUp's own "Hide" flag. Off by
+  /// default: SketchUp does not draw them. In `SkpFile.buildInstancedScene`,
+  /// hidden placements always remain in `InstancedScene.sceneHierarchy` with
+  /// `InstancedNode.hidden` set to `true`, while hidden faces inside mesh
+  /// resources and hidden loose edges inside curve resources are omitted
+  /// unless [includeHidden] is `true`. Tag (layer) visibility is separate and
+  /// unchanged (`Scene.layerHidden`).
+  final bool includeHidden;
+
+  /// Optional synchronous codec used to decode and re-encode colorized JPEG
+  /// textures during scene building (colorized PNG textures are baked natively
+  /// via `package:archive`).
+  final SkpImageCodec? imageCodec;
+
+  const ParseOptions({
+    this.onProgress,
+    this.onLog,
+    this.unpaintedFaces = 'style',
+    this.includeCurveSets = true,
+    this.originalTextures = false,
+    this.includeHidden = false,
+    this.imageCodec,
+  });
 }
 
 /// How often (in records/definitions/instances) to call onProgress during a

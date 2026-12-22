@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -11,29 +12,29 @@ namespace OpenSkp
     /// </summary>
     public static class StlExport
     {
-        private static (float nx, float ny, float nz) CalculateNormal(
-            (float x, float y, float z) v0,
-            (float x, float y, float z) v1,
-            (float x, float y, float z) v2)
+        private static (double nx, double ny, double nz) CalculateNormal(
+            (double x, double y, double z) v0,
+            (double x, double y, double z) v1,
+            (double x, double y, double z) v2)
         {
-            float e1x = v1.x - v0.x;
-            float e1y = v1.y - v0.y;
-            float e1z = v1.z - v0.z;
+            double e1x = v1.x - v0.x;
+            double e1y = v1.y - v0.y;
+            double e1z = v1.z - v0.z;
 
-            float e2x = v2.x - v0.x;
-            float e2y = v2.y - v0.y;
-            float e2z = v2.z - v0.z;
+            double e2x = v2.x - v0.x;
+            double e2y = v2.y - v0.y;
+            double e2z = v2.z - v0.z;
 
-            float nx = e1y * e2z - e1z * e2y;
-            float ny = e1z * e2x - e1x * e2z;
-            float nz = e1x * e2y - e1y * e2x;
+            double nx = e1y * e2z - e1z * e2y;
+            double ny = e1z * e2x - e1x * e2z;
+            double nz = e1x * e2y - e1y * e2x;
 
-            float len = (float)Math.Sqrt(nx * nx + ny * ny + nz * nz);
-            if (len > 1e-12f)
+            double len = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+            if (len > 1e-12)
             {
                 return (nx / len, ny / len, nz / len);
             }
-            return (0.0f, 0.0f, 0.0f);
+            return (0.0, 0.0, 0.0);
         }
 
         /// <summary>
@@ -49,29 +50,35 @@ namespace OpenSkp
             var sb = new StringBuilder();
             sb.Append("solid OpenSKP_Model").Append('\n');
 
-            foreach (var prim in scene.GlbPrimitives)
+            foreach (var prim in scene.SurfacePrimitives)
             {
+                double[] positions = Scene.WorldPositions(prim);
+                double dScale = scale;
                 int triCount = prim.Indices.Length / 3;
+                var backTriangles = prim.BackTriangles != null && prim.BackTriangles.Length > 0
+                    ? new HashSet<uint>(prim.BackTriangles)
+                    : null;
                 for (int i = 0; i < triCount; i++)
                 {
+                    if (backTriangles != null && backTriangles.Contains((uint)i)) continue;
                     uint i0 = prim.Indices[i * 3];
                     uint i1 = prim.Indices[i * 3 + 1];
                     uint i2 = prim.Indices[i * 3 + 2];
 
                     var v0 = (
-                        x: prim.Positions[i0 * 3] * scale,
-                        y: prim.Positions[i0 * 3 + 1] * scale,
-                        z: prim.Positions[i0 * 3 + 2] * scale
+                        x: positions[i0 * 3] * dScale,
+                        y: positions[i0 * 3 + 1] * dScale,
+                        z: positions[i0 * 3 + 2] * dScale
                     );
                     var v1 = (
-                        x: prim.Positions[i1 * 3] * scale,
-                        y: prim.Positions[i1 * 3 + 1] * scale,
-                        z: prim.Positions[i1 * 3 + 2] * scale
+                        x: positions[i1 * 3] * dScale,
+                        y: positions[i1 * 3 + 1] * dScale,
+                        z: positions[i1 * 3 + 2] * dScale
                     );
                     var v2 = (
-                        x: prim.Positions[i2 * 3] * scale,
-                        y: prim.Positions[i2 * 3 + 1] * scale,
-                        z: prim.Positions[i2 * 3 + 2] * scale
+                        x: positions[i2 * 3] * dScale,
+                        y: positions[i2 * 3 + 1] * dScale,
+                        z: positions[i2 * 3 + 2] * dScale
                     );
 
                     var n = CalculateNormal(v0, v1, v2);
@@ -116,10 +123,27 @@ namespace OpenSkp
         {
             if (scene == null) throw new ArgumentNullException(nameof(scene));
 
+            var surfacePrimitives = scene.SurfacePrimitives;
+            var backSets = new List<HashSet<uint>?>(surfacePrimitives.Count);
             int totalTriangles = 0;
-            foreach (var prim in scene.GlbPrimitives)
+            foreach (var prim in surfacePrimitives)
             {
-                totalTriangles += prim.Indices.Length / 3;
+                int triCount = prim.Indices.Length / 3;
+                var backSet = prim.BackTriangles != null && prim.BackTriangles.Length > 0
+                    ? new HashSet<uint>(prim.BackTriangles)
+                    : null;
+                backSets.Add(backSet);
+                if (backSet == null)
+                {
+                    totalTriangles += triCount;
+                }
+                else
+                {
+                    for (int i = 0; i < triCount; i++)
+                    {
+                        if (!backSet.Contains((uint)i)) totalTriangles++;
+                    }
+                }
             }
 
             int bufferSize = 80 + 4 + totalTriangles * 50;
@@ -135,50 +159,55 @@ namespace OpenSkp
             Array.Copy(countBytes, 0, bytes, 80, 4);
 
             int offset = 84;
-            foreach (var prim in scene.GlbPrimitives)
+            for (int pIdx = 0; pIdx < surfacePrimitives.Count; pIdx++)
             {
+                var prim = surfacePrimitives[pIdx];
+                double[] positions = Scene.WorldPositions(prim);
+                double dScale = scale;
+                var backSet = backSets[pIdx];
                 int triCount = prim.Indices.Length / 3;
                 for (int i = 0; i < triCount; i++)
                 {
+                    if (backSet != null && backSet.Contains((uint)i)) continue;
                     uint i0 = prim.Indices[i * 3];
                     uint i1 = prim.Indices[i * 3 + 1];
                     uint i2 = prim.Indices[i * 3 + 2];
 
                     var v0 = (
-                        x: prim.Positions[i0 * 3] * scale,
-                        y: prim.Positions[i0 * 3 + 1] * scale,
-                        z: prim.Positions[i0 * 3 + 2] * scale
+                        x: positions[i0 * 3] * dScale,
+                        y: positions[i0 * 3 + 1] * dScale,
+                        z: positions[i0 * 3 + 2] * dScale
                     );
                     var v1 = (
-                        x: prim.Positions[i1 * 3] * scale,
-                        y: prim.Positions[i1 * 3 + 1] * scale,
-                        z: prim.Positions[i1 * 3 + 2] * scale
+                        x: positions[i1 * 3] * dScale,
+                        y: positions[i1 * 3 + 1] * dScale,
+                        z: positions[i1 * 3 + 2] * dScale
                     );
                     var v2 = (
-                        x: prim.Positions[i2 * 3] * scale,
-                        y: prim.Positions[i2 * 3 + 1] * scale,
-                        z: prim.Positions[i2 * 3 + 2] * scale
+                        x: positions[i2 * 3] * dScale,
+                        y: positions[i2 * 3 + 1] * dScale,
+                        z: positions[i2 * 3 + 2] * dScale
                     );
 
                     var n = CalculateNormal(v0, v1, v2);
 
                     // Normal (3x Float32)
-                    WriteFloatLE(bytes, offset, n.nx);
-                    WriteFloatLE(bytes, offset + 4, n.ny);
-                    WriteFloatLE(bytes, offset + 8, n.nz);
+                    WriteFloatLE(bytes, offset, (float)n.nx);
+                    WriteFloatLE(bytes, offset + 4, (float)n.ny);
+                    WriteFloatLE(bytes, offset + 8, (float)n.nz);
 
                     // Vertices (9x Float32)
-                    WriteFloatLE(bytes, offset + 12, v0.x);
-                    WriteFloatLE(bytes, offset + 16, v0.y);
-                    WriteFloatLE(bytes, offset + 20, v0.z);
+                    WriteFloatLE(bytes, offset + 12, (float)v0.x);
+                    WriteFloatLE(bytes, offset + 16, (float)v0.y);
+                    WriteFloatLE(bytes, offset + 20, (float)v0.z);
 
-                    WriteFloatLE(bytes, offset + 24, v1.x);
-                    WriteFloatLE(bytes, offset + 28, v1.y);
-                    WriteFloatLE(bytes, offset + 32, v1.z);
+                    WriteFloatLE(bytes, offset + 24, (float)v1.x);
+                    WriteFloatLE(bytes, offset + 28, (float)v1.y);
+                    WriteFloatLE(bytes, offset + 32, (float)v1.z);
 
-                    WriteFloatLE(bytes, offset + 36, v2.x);
-                    WriteFloatLE(bytes, offset + 40, v2.y);
-                    WriteFloatLE(bytes, offset + 44, v2.z);
+                    WriteFloatLE(bytes, offset + 36, (float)v2.x);
+                    WriteFloatLE(bytes, offset + 40, (float)v2.y);
+                    WriteFloatLE(bytes, offset + 44, (float)v2.z);
 
                     // Attribute byte count (Uint16)
                     bytes[offset + 48] = 0;

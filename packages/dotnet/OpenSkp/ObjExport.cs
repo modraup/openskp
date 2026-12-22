@@ -132,9 +132,10 @@ namespace OpenSkp
         {
             if (scene == null) throw new ArgumentNullException(nameof(scene));
 
+            var surfacePrimitives = scene.SurfacePrimitives;
             var sb = new StringBuilder();
             sb.Append("# OpenSKP OBJ Export").Append('\n');
-            sb.Append($"# Primitives: {scene.GlbPrimitives.Count}").Append('\n');
+            sb.Append($"# Primitives: {surfacePrimitives.Count}").Append('\n');
 
             if (!string.IsNullOrEmpty(mtlFilename))
             {
@@ -148,16 +149,17 @@ namespace OpenSkp
             int uvOffset = 1;
             int normOffset = 1;
 
-            foreach (var prim in scene.GlbPrimitives)
+            foreach (var prim in surfacePrimitives)
             {
                 sb.Append($"o {prim.GeomName}").Append('\n');
 
-                int vertCount = prim.Positions.Length / 3;
+                double[] positions = Scene.WorldPositions(prim);
+                int vertCount = positions.Length / 3;
                 for (int i = 0; i < vertCount; i++)
                 {
-                    string x = prim.Positions[i * 3].ToString("F6", CultureInfo.InvariantCulture);
-                    string y = prim.Positions[i * 3 + 1].ToString("F6", CultureInfo.InvariantCulture);
-                    string z = prim.Positions[i * 3 + 2].ToString("F6", CultureInfo.InvariantCulture);
+                    string x = positions[i * 3].ToString("F6", CultureInfo.InvariantCulture);
+                    string y = positions[i * 3 + 1].ToString("F6", CultureInfo.InvariantCulture);
+                    string z = positions[i * 3 + 2].ToString("F6", CultureInfo.InvariantCulture);
                     sb.Append($"v {x} {y} {z}").Append('\n');
                 }
 

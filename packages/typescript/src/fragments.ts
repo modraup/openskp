@@ -1,6 +1,8 @@
 import * as flatbuffers from 'flatbuffers';
 import * as fflate from 'fflate';
+import { BinaryInput, toUint8ArrayView } from './binary-input';
 import type { InstancedScene, InstancedNode, LocalPrimitive, InstancedMeshResource } from './instanced';
+import { emitLog, type ParseOptions } from './observability';
 import { multiplyMatrices } from './transforms';
 import {
   Model,
@@ -30,6 +32,8 @@ export interface FragmentExportOptions {
   raw?: boolean;
   /** Whether to set materials to double-sided. Default: false. */
   doubleSided?: boolean;
+  /** Include nodes with `hidden === true` and their subtrees. Default: false. */
+  includeHidden?: boolean;
 }
 
 const USHORT_MAX = 65535;
@@ -61,8 +65,10 @@ function collectLeaves(
   node: InstancedNode,
   root: InstancedNode,
   parentMatrix: number[],
-  out: Leaf[]
+  out: Leaf[],
+  includeHidden: boolean
 ): void {
+  if (!includeHidden && node.hidden === true) return;
   const world = multiplyMatrices(parentMatrix, node.matrix);
   const isNamedWrapper = node !== root && !node.nameIsGenerated;
   if (node.meshResourceId !== undefined || isNamedWrapper) {
@@ -70,7 +76,7 @@ function collectLeaves(
   }
   if (node.children) {
     for (const child of node.children) {
-      collectLeaves(child, root, world, out);
+      collectLeaves(child, root, world, out, includeHidden);
     }
   }
 }
@@ -207,8 +213,9 @@ export function toFragments(
   scene: InstancedScene,
   options: FragmentExportOptions = {}
 ): Uint8Array {
+  const includeHidden = Boolean(options.includeHidden);
   const leaves: Leaf[] = [];
-  collectLeaves(scene.sceneHierarchy, scene.sceneHierarchy, IDENTITY_MATRIX, leaves);
+  collectLeaves(scene.sceneHierarchy, scene.sceneHierarchy, IDENTITY_MATRIX, leaves, includeHidden);
 
   const resourceById = new Map<string, InstancedMeshResource>();
   for (const r of scene.meshResources) {
@@ -436,6 +443,7 @@ export function toFragments(
       const trs = decomposeTrs(world);
       for (let primIdx = 0; primIdx < res.primitives.length; primIdx++) {
         const prim = res.primitives[primIdx];
+        if (prim.unpaintedBack) continue;
         const materialIndex = getMaterialIndex(prim.materialIndex);
         // Normally exactly one shell; more than one only when the
         // primitive's own triangle count exceeded what a single shell can
@@ -577,8 +585,9 @@ export function toFragments(
 
   function buildSpatialNode(node: InstancedNode): flatbuffers.Offset {
     const childOffsets: flatbuffers.Offset[] = [];
-    if (node.children) {
+    if ((includeHidden || node.hidden !== true) && node.children) {
       for (const child of node.children) {
+        if (!includeHidden && child.hidden === true) continue;
         childOffsets.push(buildSpatialNode(child));
       }
     }
@@ -710,12 +719,16 @@ function extractNameAttribute(attribute: Attribute | null): string {
  * the Fragments format itself doesn't carry them separately from the
  * `Name` attribute this function does extract.
  */
-export function fromFragments(data: Uint8Array): InstancedScene {
+export function fromFragments(data: BinaryInput, options?: ParseOptions): InstancedScene {
+  const inputBytes = toUint8ArrayView(data);
   let rawBytes: Uint8Array;
   try {
-    rawBytes = fflate.unzlibSync(data);
+    rawBytes = fflate.unzlibSync(inputBytes);
   } catch {
-    rawBytes = data;
+    // Generated FlatBuffers vector readers construct typed views (Uint32Array,
+    // Float64Array) at `bytes.byteOffset + offset`; copy only when an
+    // uncompressed caller view starts at an unaligned byteOffset.
+    rawBytes = inputBytes.byteOffset % 8 === 0 ? inputBytes : inputBytes.slice();
   }
 
   const bb = new flatbuffers.ByteBuffer(rawBytes);
@@ -843,7 +856,9 @@ export function fromFragments(data: Uint8Array): InstancedScene {
       const repClass = representation !== null ? representation.representationClass() : RepresentationClass.SHELL;
       if (!SUPPORTED_REPRESENTATION_CLASSES.has(repClass)) {
         if (!warnedUnsupported) {
-          console.warn(
+          emitLog(
+            options,
+            'warn',
             `openskp fromFragments: skipping a sample with unsupported RepresentationClass=${repClass} ` +
             '(only SHELL is read today).'
           );
@@ -966,5 +981,7 @@ export function fromFragments(data: Uint8Array): InstancedScene {
     gltfMaterials,
     textures: [],
     layerHidden,
+    unreadRootEntities: 0,
+    pages: [],
   };
 }

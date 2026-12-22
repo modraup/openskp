@@ -204,14 +204,71 @@ describe('Legacy MFC reader (classic pre-2021 .skp)', () => {
     // all) are emitted once with doubleSided=true instead of being split -
     // confirmed count from direct inspection of this fixture.
     const doubleSidedCount = scene.gltfMaterials.filter((m: any) => m.doubleSided).length;
-    expect(doubleSidedCount).toBe(4);
+    expect(doubleSidedCount).toBe(3); // unpainted faces show a colour per side (#533)
 
     // Full scene counts: matches C++'s independently-verified reference
-    // for this exact fixture (parser_test.cpp) - 21 primitives/mesh
-    // entries instead of the pre-fix 13, since 30 faces in this fixture
-    // now correctly split into two single-sided primitives each.
-    expect(scene.glbPrimitives.length).toBe(21);
-    expect(Object.keys(scene.meshIndex).length).toBe(21);
+    // for this exact fixture (parser_test.cpp) - 21 surface primitives
+    // instead of the pre-fix 13, plus the back copies of its unpainted faces.
+    expect(scene.surfacePrimitives!.length).toBe(21);
+    expect(scene.glbPrimitives.length).toBe(22);
+    expect(Object.keys(scene.meshIndex).length).toBe(22);
     expect(scene.gltfMaterials.length).toBe(13);
+  });
+
+  it('uses the first CFaceTextureCoords record when a classic face carries two', () => {
+    const dualPath = path.resolve(
+      __dirname,
+      '../../python/tests/fixtures/legacy_attribute_dictionaries_2017.skp'
+    );
+    const dualBuf = fs.readFileSync(dualPath);
+    const model = parseSkp(
+      new Uint8Array(dualBuf.buffer, dualBuf.byteOffset, dualBuf.byteLength)
+    );
+    const sree = [...model.definitions.values()].find((d) => d.name === 'Sree');
+    expect(sree).toBeDefined();
+
+    const face12 = sree!.faces.find((f) => f.persistentId === 44886);
+    const face4 = sree!.faces.find((f) => f.persistentId === 45773);
+    expect(face12).toBeDefined();
+    expect(face4).toBeDefined();
+
+    expect(face12!.loops).toHaveLength(1);
+    expect(face12!.loops[0]).toHaveLength(12);
+    expect(face4!.loops).toHaveLength(1);
+    expect(face4!.loops[0]).toHaveLength(4);
+    for (const face of [face12!, face4!]) {
+      expect(face.normal[0]).toBeCloseTo(0.0, 5);
+      expect(face.normal[1]).toBeCloseTo(-1.0, 5);
+      expect(face.normal[2]).toBeCloseTo(0.0, 5);
+    }
+
+    // 12-corner face: first record starts ~(0, -0.834765), not the discarded ~(0, -0.95).
+    expect(face12!.uvTransform).not.toBeNull();
+    expect(face12!.uvTransformBack).not.toBeNull();
+    expect(face12!.uvTransform![0]).toBeCloseTo(0.0, 5);
+    expect(face12!.uvTransform![1]).toBeCloseTo(-0.834765, 5);
+    expect(face12!.uvTransformBack![0]).toBeCloseTo(0.0, 5);
+    expect(face12!.uvTransformBack![1]).toBeCloseTo(-0.834765, 5);
+    expect(face12!.uvProjected).toBe(true);
+    expect(face12!.uvProjectedBack).toBe(true);
+
+    // 4-corner face: first record has identity front (unprojected) and ~(0, -0.834765) back.
+    expect(face4!.uvTransform).not.toBeNull();
+    expect(face4!.uvTransformBack).not.toBeNull();
+    expect(face4!.uvTransform![0]).toBeCloseTo(1.0, 5);
+    expect(face4!.uvTransform![1]).toBeCloseTo(0.0, 5);
+    expect(face4!.uvTransform![4]).toBeCloseTo(1.0, 5);
+    expect(face4!.uvTransformBack![0]).toBeCloseTo(0.0, 5);
+    expect(face4!.uvTransformBack![1]).toBeCloseTo(-0.834765, 5);
+    expect(face4!.uvProjected).toBe(false);
+    expect(face4!.uvProjectedBack).toBe(true);
+
+    for (const face of sree!.faces) {
+      for (const mat of [face.uvTransform, face.uvTransformBack]) {
+        if (mat) {
+          expect(Math.abs(mat[0]) < 1e-3 && Math.abs(mat[1] + 0.95) < 0.02).toBe(false);
+        }
+      }
+    }
   });
 });

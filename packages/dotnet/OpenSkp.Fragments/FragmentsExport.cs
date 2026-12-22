@@ -11,28 +11,20 @@ using Fb = openskp._fragments_fb;
 
 namespace OpenSkp.Fragments
 {
-    /// <summary>Direct SKP -&gt; ThatOpen Fragments (.frag) export - EXPERIMENTAL.
-    /// A port of Python's <c>openskp.export.fragments.to_fragments</c> (see
-    /// that module's own docstring for the full rationale and real-loader
-    /// verification status this port inherits) against the same vendored
+    /// <summary>Direct SKP &lt;-&gt; ThatOpen Fragments (<c>.frag</c>) export and import.
+    /// A port of Python's <c>openskp.export.fragments</c> against the vendored
     /// ThatOpen Fragments schema (<c>_fragments_fb/index.fbs</c>).
     ///
-    /// EXPORT ONLY, matching the TypeScript port (#276) - not Python's or
-    /// C++'s read side (TypeScript has no read side either; this is a
-    /// smaller, still-open gap, not unique to .NET). GUID/name-is-generated/
-    /// layer-hidden fidelity now matches Python's/C++'s in full:
+    /// Supports both export (<see cref="ToFragments"/> / <see cref="ExportFragments"/>)
+    /// and import (<see cref="FromFragments(byte[])"/> / <see cref="ReadFragments(string)"/>).
     /// <see cref="InstancedNode"/>/<see cref="InstancedScene"/> carry real
     /// per-instance source GUIDs, a generated-name flag, and the source
-    /// file's layer-hidden state (openskp#290's fix, ported here too - see
-    /// InstancedScene.cs's own name-resolution and Geometry.cs's
-    /// ExtractAttributeDictionaries in the core OpenSkp package).
+    /// file's layer-hidden state.
     ///
     /// Ships as its own package (rather than living in the core OpenSkp
     /// package) because it needs Google.FlatBuffers - the core package has
-    /// zero external dependencies today, and this mirrors Python's own
-    /// opt-in `pip install openskp[fragments]` extra instead of forcing
-    /// every OpenSkp.NET consumer to take a transitive dependency they
-    /// don't need.</summary>
+    /// zero external dependencies, and this mirrors Python's opt-in
+    /// <c>pip install "openskp[fragments]"</c> extra.</summary>
     public static class FragmentsExport
     {
         // Fragments' Shell uses `ushort` point indices by default; a shell
@@ -90,8 +82,9 @@ namespace OpenSkp.Fragments
         // separately-meshed parts). Mirrors Python's/C++'s own
         // collect_leaves exactly, using the real NameIsGenerated flag - see
         // Python's docstring for the full rationale.
-        private static void CollectLeaves(InstancedNode node, InstancedNode root, double[] parentMatrix, List<Leaf> outLeaves)
+        private static void CollectLeaves(InstancedNode node, InstancedNode root, double[] parentMatrix, List<Leaf> outLeaves, bool includeHidden)
         {
+            if (!includeHidden && node.Hidden == true) return;
             var world = Mat4Mul(parentMatrix, node.Matrix);
             bool isNamedWrapper = !ReferenceEquals(node, root) && !node.NameIsGenerated;
             if (node.MeshResourceId != null || isNamedWrapper)
@@ -100,7 +93,7 @@ namespace OpenSkp.Fragments
             }
             foreach (var child in node.Children)
             {
-                CollectLeaves(child, root, world, outLeaves);
+                CollectLeaves(child, root, world, outLeaves, includeHidden);
             }
         }
 
@@ -110,12 +103,18 @@ namespace OpenSkp.Fragments
         /// docstring for why mirroring is resolved this way.</summary>
         public readonly struct Trs
         {
+            /// <summary>Translation vector <c>[x, y, z]</c> in metres (glTF Y-up).</summary>
             public readonly double[] Position;
+            /// <summary>Unit X basis vector (negated when <see cref="Mirrored"/> is <c>true</c> so the frame is right-handed).</summary>
             public readonly double[] XDir;
+            /// <summary>Unit Y basis vector.</summary>
             public readonly double[] YDir;
+            /// <summary>Positive per-axis scale magnitudes <c>[sx, sy, sz]</c>.</summary>
             public readonly double[] Scale;
+            /// <summary><c>true</c> when the source 3x3 transform has a negative determinant.</summary>
             public readonly bool Mirrored;
 
+            /// <summary>Initializes a decomposed rigid-frame + scale/mirror result.</summary>
             public Trs(double[] position, double[] xDir, double[] yDir, double[] scale, bool mirrored)
             {
                 Position = position;
@@ -126,6 +125,7 @@ namespace OpenSkp.Fragments
             }
         }
 
+        /// <summary>Decomposes a 16-element column-major 4x4 transform matrix into <see cref="Trs"/>.</summary>
         public static Trs DecomposeTrs(double[] m)
         {
             var xAxis = new[] { m[0], m[1], m[2] };
@@ -157,11 +157,15 @@ namespace OpenSkp.Fragments
             return new Trs(pos, xDir, yDir, new[] { sx, sy, sz }, mirrored);
         }
 
+        /// <summary>Local primitive points and triangle index triples after baking non-uniform scale and mirror flip.</summary>
         public readonly struct BakedGeometry
         {
+            /// <summary>Scaled 3D vertex positions <c>[x, y, z]</c> in metres.</summary>
             public readonly List<float[]> Points;
+            /// <summary>Triangle vertex index triples (winding flipped when mirrored).</summary>
             public readonly List<uint[]> Triangles;
 
+            /// <summary>Initializes baked shell geometry.</summary>
             public BakedGeometry(List<float[]> points, List<uint[]> triangles)
             {
                 Points = points;
@@ -469,12 +473,15 @@ namespace OpenSkp.Fragments
         /// zlib-deflate-compressed - the real Fragments loader
         /// auto-detects either form. Pass <c>true</c> for the uncompressed
         /// FlatBuffers bytes directly.</param>
-        public static byte[] ToFragments(InstancedScene scene, bool raw = false)
+        /// <param name="includeHidden">Include nodes with <see cref="InstancedNode.Hidden"/>
+        /// equal to <c>true</c> and their subtrees. <c>false</c> by default,
+        /// matching the baked exports.</param>
+        public static byte[] ToFragments(InstancedScene scene, bool raw = false, bool includeHidden = false)
         {
             if (scene == null) throw new ArgumentNullException(nameof(scene));
 
             var leaves = new List<Leaf>();
-            CollectLeaves(scene.SceneHierarchy, scene.SceneHierarchy, IdentityMatrix, leaves);
+            CollectLeaves(scene.SceneHierarchy, scene.SceneHierarchy, IdentityMatrix, leaves, includeHidden);
 
             var resourceById = new Dictionary<string, InstancedMeshResource>();
             foreach (var r in scene.MeshResources) resourceById[r.Id] = r;
@@ -705,6 +712,7 @@ namespace OpenSkp.Fragments
                     for (int primIdx = 0; primIdx < res.Primitives.Count; primIdx++)
                     {
                         var prim = res.Primitives[primIdx];
+                        if (prim.UnpaintedBack) continue;
                         int materialIndex = GetMaterialIndex(prim.MaterialIndex);
                         // Normally exactly one shell; more than one only
                         // when the primitive's own triangle count exceeded
@@ -842,7 +850,12 @@ namespace OpenSkp.Fragments
             // buildSpatialNode exactly.
             Offset<Fb.SpatialStructure> BuildSpatialNode(InstancedNode node)
             {
-                var childOffsets = node.Children.Select(BuildSpatialNode).ToArray();
+                var childOffsets = (!includeHidden && node.Hidden == true)
+                    ? Array.Empty<Offset<Fb.SpatialStructure>>()
+                    : node.Children
+                        .Where(c => includeHidden || c.Hidden != true)
+                        .Select(BuildSpatialNode)
+                        .ToArray();
                 var childrenVec = Fb.SpatialStructure.CreateChildrenVector(builder, childOffsets);
 
                 StringOffset categoryOff = default;
@@ -879,11 +892,11 @@ namespace OpenSkp.Fragments
         }
 
         /// <summary>Exports an instanced scene to a <c>.frag</c> file.</summary>
-        public static void ExportFragments(InstancedScene scene, string outputPath, bool raw = false)
+        public static void ExportFragments(InstancedScene scene, string outputPath, bool raw = false, bool includeHidden = false)
         {
             var dir = Path.GetDirectoryName(outputPath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir!);
-            File.WriteAllBytes(outputPath, ToFragments(scene, raw));
+            File.WriteAllBytes(outputPath, ToFragments(scene, raw, includeHidden));
         }
 
         // RepresentationClass values this module can read geometry for
@@ -995,7 +1008,12 @@ namespace OpenSkp.Fragments
         /// <see cref="InstancedNode.AttributeDictionaries"/> are left at
         /// their defaults, since the Fragments format doesn't carry them
         /// separately from the <c>Name</c> attribute this does extract.</summary>
-        public static InstancedScene FromFragments(byte[] data)
+        public static InstancedScene FromFragments(byte[] data) => FromFragments(data, null);
+
+        /// <summary>Parses a real <c>.frag</c> file's bytes into an
+        /// <see cref="InstancedScene"/>, routing non-fatal warnings through
+        /// <paramref name="options"/> instead of writing to the console.</summary>
+        public static InstancedScene FromFragments(byte[] data, SkpParseOptions? options)
         {
             byte[] rawBytes;
             try { rawBytes = data.Length > 2 ? ZlibDecompress(data) : data; }
@@ -1165,7 +1183,8 @@ namespace OpenSkp.Fragments
                     {
                         if (!warnedUnsupported)
                         {
-                            Console.Error.WriteLine(
+                            options?.OnLog?.Invoke(
+                                SkpLogLevel.Warning,
                                 $"OpenSkp.Fragments.FromFragments: skipping a sample with unsupported " +
                                 $"RepresentationClass={repClass} (only SHELL is read today).");
                             warnedUnsupported = true;
@@ -1287,8 +1306,14 @@ namespace OpenSkp.Fragments
         }
 
         /// <summary>Reads a <c>.frag</c> file from disk into an
-        /// <see cref="InstancedScene"/>. See <see cref="FromFragments"/> for
+        /// <see cref="InstancedScene"/>. See <see cref="FromFragments(byte[])"/> for
         /// the full contract and known gaps.</summary>
-        public static InstancedScene ReadFragments(string path) => FromFragments(File.ReadAllBytes(path));
+        public static InstancedScene ReadFragments(string path) => ReadFragments(path, null);
+
+        /// <summary>Reads a <c>.frag</c> file from disk into an
+        /// <see cref="InstancedScene"/>, routing non-fatal warnings through
+        /// <paramref name="options"/>.</summary>
+        public static InstancedScene ReadFragments(string path, SkpParseOptions? options) =>
+            FromFragments(File.ReadAllBytes(path), options);
     }
 }

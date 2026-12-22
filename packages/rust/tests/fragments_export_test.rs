@@ -27,6 +27,8 @@ fn make_box_resource(id: &str) -> InstancedMeshResource {
         positions,
         indices: vec![0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6],
         material_index: 0,
+        back_triangles: Vec::new(),
+        unpainted_back: false,
     };
     InstancedMeshResource {
         id: id.to_string(),
@@ -34,6 +36,7 @@ fn make_box_resource(id: &str) -> InstancedMeshResource {
         definition_name: "Box".to_string(),
         variant_key: "1|255,255,255".to_string(),
         primitives: vec![prim],
+        origin: [0.0; 3],
     }
 }
 
@@ -212,6 +215,8 @@ fn grid_primitive(cols: u32, rows: u32) -> LocalPrimitive {
         positions,
         indices,
         material_index: 0,
+        back_triangles: Vec::new(),
+        unpainted_back: false,
     }
 }
 
@@ -223,6 +228,7 @@ fn scene_with_one_primitive(prim: LocalPrimitive, mesh_id: &str) -> InstancedSce
             definition_name: "BigMesh".to_string(),
             variant_key: "1|255,255,255".to_string(),
             primitives: vec![prim],
+            origin: [0.0; 3],
         }],
         gltf_materials: vec![GltfMaterial::default()],
         scene_hierarchy: root(vec![leaf("Big", mesh_id)]),
@@ -376,7 +382,10 @@ fn an_odd_material_count_round_trips_colors_exactly() {
                 uvs: vec![0.0; 6],
                 indices: vec![0, 1, 2],
                 material_index: i,
+                back_triangles: Vec::new(),
+                unpainted_back: false,
             }],
+            origin: [0.0; 3],
         });
         let mut gm = GltfMaterial::default();
         gm.pbr_metallic_roughness.base_color_factor = *color;
@@ -570,6 +579,9 @@ fn world_triangles(scene: &InstancedScene) -> Vec<[[i64; 3]; 3]> {
         if let Some(id) = &n.mesh_resource_id {
             let res = scene.mesh_resources.iter().find(|r| &r.id == id).unwrap();
             for p in &res.primitives {
+                if p.unpainted_back {
+                    continue;
+                }
                 let v = |i: u32| {
                     let i = i as usize * 3;
                     let w = apply(
@@ -776,7 +788,10 @@ fn follows_representation_id_not_its_vector_position_for_shell_lookup() {
             uvs: vec![0.0; 6],
             indices: vec![0, 1, 2],
             material_index: 0,
+            back_triangles: Vec::new(),
+            unpainted_back: false,
         }],
+        origin: [0.0; 3],
     };
     let mut scene = box_scene(vec![
         leaf("Item_Box", "mesh_0"),
